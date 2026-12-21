@@ -237,29 +237,6 @@ proc appendSocketData(buf: var string, data: cstring, length: cint): bool {.inli
   copyMem(addr buf[oldLen], data, int(length))
   true
 
-proc hasHttp1HeaderTerminatorWithinCap(buf: string, data: cstring, length: cint): bool {.inline.} =
-  if data == nil or length <= 0:
-    return buf.find("\r\n\r\n") >= 0
-  let oldLen = buf.len
-  let totalLen = oldLen + int(length)
-  let scanLen = min(totalLen, MaxHttp1HeaderBytes + 4)
-  if scanLen < 4:
-    return false
-  var i = 0
-  while i + 3 < scanLen:
-    let c0 = if i < oldLen: buf[i] else: data[i - oldLen]
-    if c0 == '\r':
-      let i1 = i + 1
-      let i2 = i + 2
-      let i3 = i + 3
-      let c1 = if i1 < oldLen: buf[i1] else: data[i1 - oldLen]
-      let c2 = if i2 < oldLen: buf[i2] else: data[i2 - oldLen]
-      let c3 = if i3 < oldLen: buf[i3] else: data[i3 - oldLen]
-      if c1 == '\n' and c2 == '\r' and c3 == '\n':
-        return true
-    inc i
-  false
-
 proc openWsConnection(client: var HttpClient, ws: WsConnection): bool
 proc scheduleWsReconnect(ws: WsConnection)
 
@@ -649,7 +626,7 @@ proc handleWsUpgradeData(client: var HttpClient, conn: ptr PooledConnection,
     notifyWsError(ws, "websocket handshake response too large")
     return us_socket_close(ssl, s, 0, nil)
 
-  let headerEnd = ws.recvBuf.find("\r\n\r\n")
+  let headerEnd = findCrLfCrLf(ws.recvBuf, 0)
   if headerEnd < 0:
     return s
 
@@ -1696,7 +1673,7 @@ proc onClientDataKnown(ssl: cint, s: UsSocketPtr, data: cstring, length: cint): 
     let oldLen = conn.recvBuf.len
     if cd.h1Parser.state in {psStatusLine, psHeaders} and
         oldLen + int(length) > MaxHttp1HeaderBytes and
-        not hasHttp1HeaderTerminatorWithinCap(conn.recvBuf, data, length):
+        not hasHeaderTerminatorWithinCap(conn.recvBuf, data, length):
       return failH1ParseError(client, conn, cd, ssl, s)
     if oldLen + int(length) > MaxClientRecvBufSize:
       let errCount = conn.pendingCallbacks.len

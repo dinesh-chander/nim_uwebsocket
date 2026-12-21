@@ -72,57 +72,74 @@ proc addJsonUnicodeEscape(b: var JsonBuilder, ch: char) {.inline.} =
   b.buf.add(HexDigits[(code shr 4) and 0x0f])
   b.buf.add(HexDigits[code and 0x0f])
 
+const
+  jsonEscapeByteHighBits = 0x8080808080808080'u64
+  jsonEscapeByteLowMask = 0x0101010101010101'u64
+  jsonEscapeControlFloor = 0x2020202020202020'u64
+  jsonEscapeQuoteMask = 0x2222222222222222'u64
+  jsonEscapeSlashMask = 0x5c5c5c5c5c5c5c5c'u64
+
+proc jsonEscapeHasZeroByte(word: uint64): bool {.inline.} =
+  ((word - jsonEscapeByteLowMask) and (not word) and jsonEscapeByteHighBits) != 0
+
+proc nextJsonEscapeByte(value: string, start: int): int {.inline.} =
+  ## Index of the first JSON-unsafe byte (control byte, `"`, or `\\`)
+  ## at or after `start`, or `value.len` when none. SWAR scan tests 8
+  ## bytes per uint64; a scalar loop resolves the break chunk and the
+  ## short tail. Bytes >= 0x80 are safe and copied verbatim.
+  let vlen = value.len
+  var idx = start
+  # Scalar pre-check for the first two bytes: escape-dense strings hit
+  # here and never pay for a chunk load.
+  if idx < vlen:
+    let c0 = value[idx]
+    if ord(c0) < 0x20 or c0 == '"' or c0 == '\\':
+      return idx
+  if idx + 1 < vlen:
+    let c1 = value[idx + 1]
+    if ord(c1) < 0x20 or c1 == '"' or c1 == '\\':
+      return idx + 1
+  while idx + 8 <= vlen:
+    var chunk: uint64
+    copyMem(addr chunk, unsafeAddr value[idx], 8)
+    if jsonEscapeHasZeroByte(chunk xor jsonEscapeQuoteMask) or
+       jsonEscapeHasZeroByte(chunk xor jsonEscapeSlashMask) or
+       ((chunk - jsonEscapeControlFloor) and (not chunk) and
+        jsonEscapeByteHighBits) != 0'u64:
+      break
+    idx += 8
+  while idx < vlen:
+    let c = value[idx]
+    if ord(c) < 0x20 or c == '"' or c == '\\':
+      return idx
+    inc idx
+  vlen
+
 ## Append a string as a quoted, JSON-escaped value.
 proc addEscaped*(b: var JsonBuilder, s: string) =
   b.buf.add('"')
-  var copyStart = 0
   var i = 0
-
-  template flushCopy() =
-    if i > copyStart:
-      appendCopy(b.buf, s, copyStart, i - copyStart)
-
   while i < s.len:
-    let c = s[i]
-    if (cast[uint8](c) and 0b1000_0000'u8) == 0'u8:
-      case c
-      of '"':
-        flushCopy()
-        b.buf.add("\\\"")
-        inc i
-        copyStart = i
-      of '\\':
-        flushCopy()
-        b.buf.add("\\\\")
-        inc i
-        copyStart = i
-      of '\n':
-        flushCopy()
-        b.buf.add("\\n")
-        inc i
-        copyStart = i
-      of '\r':
-        flushCopy()
-        b.buf.add("\\r")
-        inc i
-        copyStart = i
-      of '\t':
-        flushCopy()
-        b.buf.add("\\t")
-        inc i
-        copyStart = i
-      else:
-        if ord(c) < 0x20:
-          flushCopy()
-          b.addJsonUnicodeEscape(c)
-          inc i
-          copyStart = i
-        else:
-          inc i
+    let hit = nextJsonEscapeByte(s, i)
+    if hit >= s.len:
+      appendCopy(b.buf, s, i, s.len - i)
+      break
+    if hit > i:
+      appendCopy(b.buf, s, i, hit - i)
+    case s[hit]
+    of '"':
+      b.buf.add("\\\"")
+    of '\\':
+      b.buf.add("\\\\")
+    of '\n':
+      b.buf.add("\\n")
+    of '\r':
+      b.buf.add("\\r")
+    of '\t':
+      b.buf.add("\\t")
     else:
-      inc i
-
-  flushCopy()
+      b.addJsonUnicodeEscape(s[hit])
+    i = hit + 1
   b.buf.add('"')
 
 ## Append an int as a JSON number.

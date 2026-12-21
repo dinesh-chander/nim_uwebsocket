@@ -183,6 +183,8 @@ const
   DefaultConnectionTimeout = 120
   DefaultMaxConnections = 100000
   DefaultWsKeepaliveInterval = 30000
+  ## Default keepalive stagger: 0 spreads no sweep, so each tick pings every connection (legacy burst).
+  DefaultWsKeepaliveStaggerTicks = 0
   # Security: WebSocket idle timeout prevents abandoned connections from
   # consuming server resources indefinitely. 60s balances responsiveness
   # with protection. Set to 0 to explicitly disable if required.
@@ -744,6 +746,7 @@ type
     maxConnections*: int        # Max concurrent connections (default: 10000)
     maxPendingBytesPerSocket*: int  # Max queued unsent bytes per socket
     wsKeepaliveInterval*: int   # WebSocket keepalive ping interval in ms (default: 30000)
+    wsKeepaliveStaggerTicks*: int # Ticks to spread one full keepalive sweep over (0 = ping all per tick, default: 0)
     wsIdleTimeoutSeconds*: int  # WebSocket idle timeout in seconds (default: 60, 0 = disabled)
                                 # Security: Prevents abandoned websocket connections from exhausting resources
     wsMaxBackpressure*: int     # Max queued outgoing websocket bytes per socket (0 = unlimited)
@@ -1335,13 +1338,6 @@ proc hasUnsafeHeaderValueBytes(value: string): bool {.inline.} =
     inc i
   false
 
-proc hasValidHeaderValueBytes(data: openArray[byte], startPos: int, endPos: int): bool {.inline.} =
-  var i = startPos
-  while i < endPos:
-    if not ValidHeaderValueByteTable[data[i]]:
-      return false
-    inc i
-  true
 
 proc wsKey(ws: WebSocket): string {.inline.} =
   if ws == nil or ws.socket == nil:
@@ -4913,10 +4909,22 @@ when defined(aarch64) or defined(arm64):
     while (i + 16 <= endPos) {
       uint8x16_t chunk = vld1q_u8(data + i);
       uint8x16_t cmp = vceqq_u8(chunk, vNeedle);
-      if (vmaxvq_u8(cmp) != 0) {
-        for (int j = 0; j < 16; j++) {
-          if (i + j < endPos && data[i + j] == needle) return i + j;
-        }
+      /* Pack lane high bits: cmp bytes are 0xFF or 0, so each set byte
+       * contributes exactly one high bit at position 8*j+7. The low
+       * uint64 lane holds bytes 0..7, the high lane bytes 8..15, so
+       * ctz/8 recovers the byte index without a scalar rescan. */
+      uint64x2_t words = vreinterpretq_u64_u8(cmp);
+      uint64_t lo = vgetq_lane_u64(words, 0);
+      uint64_t hi = vgetq_lane_u64(words, 1);
+      while (lo != 0) {
+        int offset = __builtin_ctzll(lo) >> 3;
+        if (i + offset < endPos && data[i + offset] == needle) return i + offset;
+        lo &= lo - 1;
+      }
+      while (hi != 0) {
+        int offset = 8 + (__builtin_ctzll(hi) >> 3);
+        if (i + offset < endPos && data[i + offset] == needle) return i + offset;
+        hi &= hi - 1;
       }
       i += 16;
     }
@@ -4933,10 +4941,18 @@ when defined(aarch64) or defined(arm64):
     while (i + 16 <= n) {
       uint8x16_t chunk = vld1q_u8(data + i);
       uint8x16_t cmp = vceqq_u8(chunk, vCr);
-      if (vmaxvq_u8(cmp) != 0) {
-        for (int j = 0; j < 16; j++) {
-          if (i + j < n && data[i + j] == 0x0D && data[i + j + 1] == 0x0A) return i + j;
-        }
+      uint64x2_t words = vreinterpretq_u64_u8(cmp);
+      uint64_t lo = vgetq_lane_u64(words, 0);
+      uint64_t hi = vgetq_lane_u64(words, 1);
+      while (lo != 0) {
+        int offset = __builtin_ctzll(lo) >> 3;
+        if (i + offset < n && data[i + offset] == 0x0D && data[i + offset + 1] == 0x0A) return i + offset;
+        lo &= lo - 1;
+      }
+      while (hi != 0) {
+        int offset = 8 + (__builtin_ctzll(hi) >> 3);
+        if (i + offset < n && data[i + offset] == 0x0D && data[i + offset + 1] == 0x0A) return i + offset;
+        hi &= hi - 1;
       }
       i += 16;
     }
@@ -4953,12 +4969,22 @@ when defined(aarch64) or defined(arm64):
     while (i + 16 <= n) {
       uint8x16_t chunk = vld1q_u8(data + i);
       uint8x16_t cmp = vceqq_u8(chunk, vCr);
-      if (vmaxvq_u8(cmp) != 0) {
-        for (int j = 0; j < 16; j++) {
-          if (i + j < n &&
-              data[i + j] == 0x0D && data[i + j + 1] == 0x0A &&
-              data[i + j + 2] == 0x0D && data[i + j + 3] == 0x0A) return i + j;
-        }
+      uint64x2_t words = vreinterpretq_u64_u8(cmp);
+      uint64_t lo = vgetq_lane_u64(words, 0);
+      uint64_t hi = vgetq_lane_u64(words, 1);
+      while (lo != 0) {
+        int offset = __builtin_ctzll(lo) >> 3;
+        if (i + offset < n &&
+            data[i + offset] == 0x0D && data[i + offset + 1] == 0x0A &&
+            data[i + offset + 2] == 0x0D && data[i + offset + 3] == 0x0A) return i + offset;
+        lo &= lo - 1;
+      }
+      while (hi != 0) {
+        int offset = 8 + (__builtin_ctzll(hi) >> 3);
+        if (i + offset < n &&
+            data[i + offset] == 0x0D && data[i + offset + 1] == 0x0A &&
+            data[i + offset + 2] == 0x0D && data[i + offset + 3] == 0x0A) return i + offset;
+        hi &= hi - 1;
       }
       i += 16;
     }
@@ -5044,11 +5070,152 @@ when defined(amd64):
     }
     return -1;
   }
+
+#if defined(__GNUC__) || defined(__clang__)
+#include <immintrin.h>
+/* AVX2 kernels carry a target attribute and are reached only through the
+ * dispatchers below, which check __builtin_cpu_supports at runtime. A
+ * compile-time gate would bake AVX2 into -march=native builds and fault
+ * on older CPUs; see ws_unmask_simd.h. Remaining <32-byte spans fall
+ * through to the SSE2 kernels, which handle the scalar tail. */
+__attribute__((target("avx2")))
+static inline int avx2_find_byte(const unsigned char* data, int startPos, int endPos, unsigned char needle) {
+  int i = startPos;
+  __m256i vNeedle = _mm256_set1_epi8((char)needle);
+  while (i + 32 <= endPos) {
+    __m256i chunk = _mm256_loadu_si256((const __m256i*)(data + i));
+    int mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, vNeedle));
+    while (mask != 0) {
+      int offset = __builtin_ctz((unsigned)mask);
+      if (i + offset < endPos) return i + offset;
+      mask &= mask - 1;
+    }
+    i += 32;
+  }
+  return sse2_find_byte(data, i, endPos, needle);
+}
+
+__attribute__((target("avx2")))
+static inline int avx2_find_crlf(const unsigned char* data, int startPos, int n) {
+  int i = startPos;
+  __m256i vCr = _mm256_set1_epi8(0x0D);
+  while (i + 32 <= n) {
+    __m256i chunk = _mm256_loadu_si256((const __m256i*)(data + i));
+    int mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, vCr));
+    while (mask != 0) {
+      int offset = __builtin_ctz((unsigned)mask);
+      if (i + offset < n && data[i + offset + 1] == 0x0A) return i + offset;
+      mask &= mask - 1;
+    }
+    i += 32;
+  }
+  return sse2_find_crlf(data, i, n);
+}
+
+__attribute__((target("avx2")))
+static inline int avx2_find_header_terminator(const unsigned char* data, int startPos, int n) {
+  int i = startPos;
+  __m256i vCr = _mm256_set1_epi8(0x0D);
+  while (i + 32 <= n) {
+    __m256i chunk = _mm256_loadu_si256((const __m256i*)(data + i));
+    int mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, vCr));
+    while (mask != 0) {
+      int offset = __builtin_ctz((unsigned)mask);
+      if (i + offset < n &&
+          data[i + offset + 1] == 0x0A &&
+          data[i + offset + 2] == 0x0D &&
+          data[i + offset + 3] == 0x0A) return i + offset;
+      mask &= mask - 1;
+    }
+    i += 32;
+  }
+  return sse2_find_header_terminator(data, i, n);
+}
+
+static inline int dispatch_find_byte(const unsigned char* data, int startPos, int endPos, unsigned char needle) {
+  if (__builtin_cpu_supports("avx2")) return avx2_find_byte(data, startPos, endPos, needle);
+  return sse2_find_byte(data, startPos, endPos, needle);
+}
+static inline int dispatch_find_crlf(const unsigned char* data, int startPos, int n) {
+  if (__builtin_cpu_supports("avx2")) return avx2_find_crlf(data, startPos, n);
+  return sse2_find_crlf(data, startPos, n);
+}
+static inline int dispatch_find_header_terminator(const unsigned char* data, int startPos, int n) {
+  if (__builtin_cpu_supports("avx2")) return avx2_find_header_terminator(data, startPos, n);
+  return sse2_find_header_terminator(data, startPos, n);
+}
+#else
+/* Non-GNU/Clang (e.g. MSVC): no target attribute / builtin dispatch;
+ * SSE2 is the amd64 baseline there. */
+static inline int dispatch_find_byte(const unsigned char* data, int startPos, int endPos, unsigned char needle) {
+  return sse2_find_byte(data, startPos, endPos, needle);
+}
+static inline int dispatch_find_crlf(const unsigned char* data, int startPos, int n) {
+  return sse2_find_crlf(data, startPos, n);
+}
+static inline int dispatch_find_header_terminator(const unsigned char* data, int startPos, int n) {
+  return sse2_find_header_terminator(data, startPos, n);
+}
+#endif
   """.}
 
-  proc sse2FindByte(data: ptr UncheckedArray[byte], startPos, endPos: int, needle: byte): int {.importc: "sse2_find_byte", nodecl.}
-  proc sse2FindCrlf(data: ptr UncheckedArray[byte], startPos, n: int): int {.importc: "sse2_find_crlf", nodecl.}
-  proc sse2FindHeaderTerminator(data: ptr UncheckedArray[byte], startPos, n: int): int {.importc: "sse2_find_header_terminator", nodecl.}
+  proc sse2FindByte(data: ptr UncheckedArray[byte], startPos, endPos: int, needle: byte): int {.importc: "dispatch_find_byte", nodecl.}
+  proc sse2FindCrlf(data: ptr UncheckedArray[byte], startPos, n: int): int {.importc: "dispatch_find_crlf", nodecl.}
+  proc sse2FindHeaderTerminator(data: ptr UncheckedArray[byte], startPos, n: int): int {.importc: "dispatch_find_header_terminator", nodecl.}
+
+when defined(aarch64) or defined(arm64):
+  {.emit: """
+  #include <arm_neon.h>
+  static inline int neon_valid_header_value(const unsigned char* data, int startPos, int endPos) {
+    int i = startPos;
+    uint8x16_t vTab = vdupq_n_u8(0x09);
+    uint8x16_t vDel = vdupq_n_u8(0x7F);
+    while (i + 16 <= endPos) {
+      uint8x16_t d = vld1q_u8(data + i);
+      /* Bad iff b < 0x20 (except tab) or b == 0x7F; bytes >= 0x80 are
+       * valid obs-text, so only the low range and DEL need testing. */
+      uint8x16_t bad = vandnq_u8(vcltq_u8(d, vdupq_n_u8(0x20)), vceqq_u8(d, vTab));
+      bad = vorrq_u8(bad, vceqq_u8(d, vDel));
+      if (vmaxvq_u8(bad) != 0) return 0;
+      i += 16;
+    }
+    while (i < endPos) {
+      unsigned char b = data[i];
+      if (!(b == 0x09 || (b >= 0x20 && b <= 0x7E) || b >= 0x80)) return 0;
+      i++;
+    }
+    return 1;
+  }
+  """.}
+  proc neonValidHeaderValue(data: ptr UncheckedArray[byte], startPos, endPos: int): cint {.importc: "neon_valid_header_value", nodecl.}
+
+when defined(amd64):
+  {.emit: """
+  #include <emmintrin.h>
+  static inline int sse2_valid_header_value(const unsigned char* data, int startPos, int endPos) {
+    int i = startPos;
+    __m128i vTab = _mm_set1_epi8(0x09);
+    __m128i vDel = _mm_set1_epi8(0x7F);
+    __m128i v1f = _mm_set1_epi8(0x1F);
+    while (i + 16 <= endPos) {
+      __m128i d = _mm_loadu_si128((const __m128i*)(data + i));
+      /* Bad iff b <= 0x1F (except tab) or b == 0x7F. min_epu8(d, 0x1F)
+       * equals d exactly for b <= 0x1F; bytes >= 0x80 are valid obs-text. */
+      __m128i bad = _mm_cmpeq_epi8(_mm_min_epu8(d, v1f), d);
+      bad = _mm_andnot_si128(_mm_cmpeq_epi8(d, vTab), bad);
+      bad = _mm_or_si128(bad, _mm_cmpeq_epi8(d, vDel));
+      if (_mm_movemask_epi8(bad) != 0) return 0;
+      i += 16;
+    }
+    while (i < endPos) {
+      unsigned char b = data[i];
+      if (!(b == 0x09 || (b >= 0x20 && b <= 0x7E) || b >= 0x80)) return 0;
+      i++;
+    }
+    return 1;
+  }
+  """.}
+  proc sse2ValidHeaderValue(data: ptr UncheckedArray[byte], startPos, endPos: int): cint {.importc: "sse2_valid_header_value", nodecl.}
 
 proc swarFindByte(data: openArray[byte], startPos, endPos: int, needle: byte): int {.inline.} =
   when defined(aarch64) or defined(arm64):
@@ -5059,15 +5226,16 @@ proc swarFindByte(data: openArray[byte], startPos, endPos: int, needle: byte): i
       return sse2FindByte(cast[ptr UncheckedArray[byte]](unsafeAddr data[0]), startPos, endPos, needle)
   var i = startPos
   when sizeof(pointer) >= 8:
-    let baseAddr = cast[uint](unsafeAddr data[0])
-    while i + 8 <= endPos:
-      var word: uint64
-      copyMem(addr word, cast[pointer](baseAddr + uint(i)), 8)
-      if swarHasByte(word, needle):
-        for j in 0 .. 7:
-          if i + j < endPos and data[i + j] == needle:
-            return i + j
-      i += 8
+    if i + 8 <= endPos:
+      let baseAddr = cast[uint](unsafeAddr data[0])
+      while i + 8 <= endPos:
+        var word: uint64
+        copyMem(addr word, cast[pointer](baseAddr + uint(i)), 8)
+        if swarHasByte(word, needle):
+          for j in 0 .. 7:
+            if i + j < endPos and data[i + j] == needle:
+              return i + j
+        i += 8
   while i < endPos:
     if data[i] == needle:
       return i
@@ -5087,15 +5255,16 @@ proc findCrlfBounded(data: openArray[byte], startPos, endPos: int): int {.inline
     if n - i >= 16:
       return sse2FindCrlf(cast[ptr UncheckedArray[byte]](unsafeAddr data[0]), i, n)
   when sizeof(pointer) >= 8:
-    let baseAddr = cast[uint](unsafeAddr data[0])
-    while i + 8 <= n:
-      var word: uint64
-      copyMem(addr word, cast[pointer](baseAddr + uint(i)), 8)
-      if swarHasByte(word, byte('\r')):
-        for j in 0 .. 7:
-          if i + j < n and data[i + j] == byte('\r') and data[i + j + 1] == byte('\n'):
-            return i + j
-      i += 8
+    if i + 8 <= n:
+      let baseAddr = cast[uint](unsafeAddr data[0])
+      while i + 8 <= n:
+        var word: uint64
+        copyMem(addr word, cast[pointer](baseAddr + uint(i)), 8)
+        if swarHasByte(word, byte('\r')):
+          for j in 0 .. 7:
+            if i + j < n and data[i + j] == byte('\r') and data[i + j + 1] == byte('\n'):
+              return i + j
+        i += 8
   while i < n:
     if data[i] == byte('\r') and data[i + 1] == byte('\n'):
       return i
@@ -5120,23 +5289,42 @@ proc findHeaderTerminator(data: openArray[byte], startPos, endPos: int): int {.i
     if n - i >= 16:
       return sse2FindHeaderTerminator(cast[ptr UncheckedArray[byte]](unsafeAddr data[0]), i, n)
   when sizeof(pointer) >= 8:
-    let baseAddr = cast[uint](unsafeAddr data[0])
-    while i + 8 <= n:
-      var word: uint64
-      copyMem(addr word, cast[pointer](baseAddr + uint(i)), 8)
-      if swarHasByte(word, byte('\r')):
-        for j in 0 .. 7:
-          if i + j < n and
-             data[i + j] == byte('\r') and data[i + j + 1] == byte('\n') and
-             data[i + j + 2] == byte('\r') and data[i + j + 3] == byte('\n'):
-            return i + j
-      i += 8
+    if i + 8 <= n:
+      let baseAddr = cast[uint](unsafeAddr data[0])
+      while i + 8 <= n:
+        var word: uint64
+        copyMem(addr word, cast[pointer](baseAddr + uint(i)), 8)
+        if swarHasByte(word, byte('\r')):
+          for j in 0 .. 7:
+            if i + j < n and
+               data[i + j] == byte('\r') and data[i + j + 1] == byte('\n') and
+               data[i + j + 2] == byte('\r') and data[i + j + 3] == byte('\n'):
+              return i + j
+        i += 8
   while i < n:
     if data[i] == byte('\r') and data[i + 1] == byte('\n') and
        data[i + 2] == byte('\r') and data[i + 3] == byte('\n'):
       return i
     inc i
   -1
+
+proc hasValidHeaderValueBytes(data: openArray[byte], startPos: int, endPos: int): bool {.inline.} =
+  # Vectorized range check for spans of >= 16 bytes (SSE2/NEON kernels
+  # test tab / 0x20..0x7E / >= 0x80 in one lane); scalar table lookup
+  # below the threshold, where a vector prologue loses. Same predicate
+  # as ValidHeaderValueByteTable.
+  when defined(aarch64) or defined(arm64):
+    if endPos - startPos >= 16:
+      return neonValidHeaderValue(cast[ptr UncheckedArray[byte]](unsafeAddr data[0]), startPos, endPos) != 0
+  elif defined(amd64):
+    if endPos - startPos >= 16:
+      return sse2ValidHeaderValue(cast[ptr UncheckedArray[byte]](unsafeAddr data[0]), startPos, endPos) != 0
+  var i = startPos
+  while i < endPos:
+    if not ValidHeaderValueByteTable[data[i]]:
+      return false
+    inc i
+  true
 
 proc parseSingleContentLengthValue(data: openArray[byte], startPos, endPos: int, contentLength: var int): bool {.inline.} =
   var i = startPos
@@ -9375,54 +9563,17 @@ proc unmaskInPlace(
   payloadLen: int,
   k0, k1, k2, k3: byte
 ) {.inline.} =
+  # Route through `wsUnmaskPayload`: the C helper selects AVX2/SSE2/NEON
+  # at runtime (scalar tail fallback) and, like the previous SWAR loop,
+  # XORs payload byte `i` with mask key `i and 3` starting at `payloadPos`.
+  # Its vector chunks are multiples of 16 and its tail multiples of 8,
+  # so the mask phase is preserved across chunk boundaries.
   if payloadLen <= 0:
     return
-  var i = 0
-  let maskKeys = [k0, k1, k2, k3]
-  when cpuEndian == littleEndian:
-    let m32 = uint32(k0) or
-              (uint32(k1) shl 8) or
-              (uint32(k2) shl 16) or
-              (uint32(k3) shl 24)
-    let m64 = uint64(m32) or (uint64(m32) shl 32)
-    let base = cast[uint](addr data[payloadPos])
-    let misalign = int(base and 7'u)
-    if misalign != 0:
-      let headBytes = min(8 - misalign, payloadLen)
-      while i < headBytes:
-        data[payloadPos + i] = data[payloadPos + i] xor maskKeys[i and 3]
-        inc i
-    if i + 8 <= payloadLen:
-      let rotAmount = i and 3
-      var rm64 = m64
-      if rotAmount != 0:
-        let rm32 = (m32 shr uint32(rotAmount * 8)) or (m32 shl uint32((4 - rotAmount) * 8))
-        rm64 = uint64(rm32) or (uint64(rm32) shl 32)
-      let p64 = cast[ptr UncheckedArray[uint64]](addr data[payloadPos + i])
-      var j = 0
-      let count64 = (payloadLen - i) shr 3
-      while j < count64:
-        p64[j] = p64[j] xor rm64
-        inc j
-      i += count64 shl 3
-    if i + 4 <= payloadLen:
-      let rotAmount = i and 3
-      var rm32 = m32
-      if rotAmount != 0:
-        rm32 = (m32 shr uint32(rotAmount * 8)) or (m32 shl uint32((4 - rotAmount) * 8))
-      let p32 = cast[ptr UncheckedArray[uint32]](addr data[payloadPos + i])
-      p32[0] = p32[0] xor rm32
-      i += 4
-  else:
-    while i + 4 <= payloadLen:
-      data[payloadPos + i] = data[payloadPos + i] xor k0
-      data[payloadPos + i + 1] = data[payloadPos + i + 1] xor k1
-      data[payloadPos + i + 2] = data[payloadPos + i + 2] xor k2
-      data[payloadPos + i + 3] = data[payloadPos + i + 3] xor k3
-      i += 4
-  while i < payloadLen:
-    data[payloadPos + i] = data[payloadPos + i] xor maskKeys[i and 3]
-    inc i
+  wsUnmaskPayload(
+    cast[ptr char](addr data[payloadPos]), payloadLen,
+    [char(k0), char(k1), char(k2), char(k3)]
+  )
 
 proc unmaskWebSocketPayload(
   data: openArray[byte],
@@ -9430,67 +9581,17 @@ proc unmaskWebSocketPayload(
   payloadLen: int,
   k0, k1, k2, k3: byte
 ): string {.inline, used.} =
+  # Copy then unmask in place via `wsUnmaskPayload` (see `unmaskInPlace`).
+  # The unmask starts at result index 0, so mask phase is `i and 3` as
+  # before; `copyMem` preserves the source bytes exactly.
   result = newStringUninit(payloadLen)
   if payloadLen <= 0:
     return
-  var i = 0
-  let maskKeys = [k0, k1, k2, k3]
-  when cpuEndian == littleEndian:
-    let m32 = uint32(k0) or
-              (uint32(k1) shl 8) or
-              (uint32(k2) shl 16) or
-              (uint32(k3) shl 24)
-    let m64 = uint64(m32) or (uint64(m32) shl 32)
-    let dstBase = cast[uint](addr result[0])
-    let dstMisalign = int(dstBase and 7'u)
-    if dstMisalign != 0 and payloadLen >= 8:
-      let headBytes = min(8 - dstMisalign, payloadLen)
-      while i < headBytes:
-        result[i] = char(data[payloadPos + i] xor maskKeys[i and 3])
-        inc i
-    if i + 8 <= payloadLen:
-      let rotAmount = i and 3
-      var rm64 = m64
-      if rotAmount != 0:
-        let rm32 = (m32 shr uint32(rotAmount * 8)) or (m32 shl uint32((4 - rotAmount) * 8))
-        rm64 = uint64(rm32) or (uint64(rm32) shl 32)
-      let dst64 = cast[ptr UncheckedArray[uint64]](addr result[i])
-      var j = 0
-      let count64 = (payloadLen - i) shr 3
-      let srcP = cast[uint](unsafeAddr data[payloadPos + i])
-      let srcAligned = (srcP and 7'u) == 0'u
-      if srcAligned:
-        let src64 = cast[ptr UncheckedArray[uint64]](unsafeAddr data[payloadPos + i])
-        while j < count64:
-          dst64[j] = src64[j] xor rm64
-          inc j
-      else:
-        var tmp64: uint64
-        while j < count64:
-          copyMem(addr tmp64, unsafeAddr data[payloadPos + i + j * 8], 8)
-          dst64[j] = tmp64 xor rm64
-          inc j
-      i += count64 shl 3
-    if i + 4 <= payloadLen:
-      let rotAmount = i and 3
-      var rm32 = m32
-      if rotAmount != 0:
-        rm32 = (m32 shr uint32(rotAmount * 8)) or (m32 shl uint32((4 - rotAmount) * 8))
-      var tmp32: uint32
-      copyMem(addr tmp32, unsafeAddr data[payloadPos + i], 4)
-      tmp32 = tmp32 xor rm32
-      copyMem(addr result[i], addr tmp32, 4)
-      i += 4
-  else:
-    while i + 4 <= payloadLen:
-      result[i] = char(data[payloadPos + i] xor k0)
-      result[i + 1] = char(data[payloadPos + i + 1] xor k1)
-      result[i + 2] = char(data[payloadPos + i + 2] xor k2)
-      result[i + 3] = char(data[payloadPos + i + 3] xor k3)
-      i += 4
-  while i < payloadLen:
-    result[i] = char(data[payloadPos + i] xor maskKeys[i and 3])
-    inc i
+  copyMem(addr result[0], unsafeAddr data[payloadPos], payloadLen)
+  wsUnmaskPayload(
+    cast[ptr char](addr result[0]), payloadLen,
+    [char(k0), char(k1), char(k2), char(k3)]
+  )
 
 proc unmaskWebSocketPayloadInPlace(
   data: var openArray[byte],
@@ -9886,9 +9987,10 @@ proc isAsciiOnlyForTest*(data: string): bool {.inline.} =
 proc isAsciiOnlyBytesForTest*(data: openArray[byte], start: int, length: int): bool {.inline.} =
   isAsciiOnlyBytes(data, start, length)
 
-## RFC 6455 §8.1 strict UTF-8 validator. Returns byte index of first error, -1 when valid.
-## Generic over byte-like sequences; both `openArray[byte]` and `string` (via toOpenArray) are accepted.
-proc validateUtf8Impl[T: byte | char](data: openArray[T], start: int, length: int): int {.inline.} =
+## Scalar RFC 6455 §8.1 strict UTF-8 validator: authoritative for every
+## chunk containing a high bit. Returns the byte index of the first error
+## relative to `start`, or -1 when valid.
+proc validateUtf8ScalarImpl[T: byte | char](data: openArray[T], start: int, length: int): int {.inline.} =
   if length == 0:
     return -1
   var i = 0
@@ -9939,6 +10041,53 @@ proc validateUtf8Impl[T: byte | char](data: openArray[T], start: int, length: in
     else:
       return i
   -1
+
+## RFC 6455 §8.1 strict UTF-8 validator. Returns byte index of first error, -1 when valid.
+## Generic over byte-like sequences; both `openArray[byte]` and `string` (via toOpenArray) are accepted.
+## A vector high-bit pre-scan skips 16/32-byte all-ASCII chunks (SSE2 on
+## amd64, NEON on arm64, 8-byte SWAR on little-endian portable builds);
+## the first chunk containing a high bit is handed to the scalar validator
+## from that chunk's start, so overlong/surrogate/range decisions are
+## unchanged. Target-CPU gated via `swarUseSse2`/`swarUseNeon`, not hostCPU.
+proc validateUtf8Impl[T: byte | char](data: openArray[T], start: int, length: int): int {.inline.} =
+  if length == 0:
+    return -1
+  var i = 0
+  when swarUseSse2:
+    let p = cast[uint](unsafeAddr data[start])
+    while i + 32 <= length:
+      let a = mm_loadu_si128(cast[ptr M128i](cast[pointer](p + uint(i))))
+      let b = mm_loadu_si128(cast[ptr M128i](cast[pointer](p + uint(i + 16))))
+      if (mm_movemask_epi8(a) or mm_movemask_epi8(b)) != 0:
+        break
+      i += 32
+    while i + 16 <= length:
+      let v = mm_loadu_si128(cast[ptr M128i](cast[pointer](p + uint(i))))
+      if mm_movemask_epi8(v) != 0:
+        break
+      i += 16
+  elif swarUseNeon:
+    let p = cast[uint](unsafeAddr data[start])
+    while i + 32 <= length:
+      if vmaxvq_u8(vld1q_u8(cast[pointer](p + uint(i)))) >= 0x80'u8 or
+          vmaxvq_u8(vld1q_u8(cast[pointer](p + uint(i + 16)))) >= 0x80'u8:
+        break
+      i += 32
+    while i + 16 <= length:
+      if vmaxvq_u8(vld1q_u8(cast[pointer](p + uint(i)))) >= 0x80'u8:
+        break
+      i += 16
+  else:
+    when cpuEndian == littleEndian:
+      let p = cast[uint](unsafeAddr data[start])
+      while i + 8 <= length:
+        var w: uint64
+        copyMem(addr w, cast[pointer](p + uint(i)), 8)
+        if (w and 0x8080808080808080'u64) != 0:
+          break
+        i += 8
+  let r = validateUtf8ScalarImpl(data, start + i, length - i)
+  if r == -1: -1 else: i + r
 
 proc validateUtf8Bytes(data: openArray[byte], start: int, length: int): int {.inline.} =
   validateUtf8Impl(data, start, length)
@@ -10179,6 +10328,29 @@ proc runLoopPostMaintenance(server: HttpServer) {.inline.} =
       server.emitServerPanic("loopPostCallback_defect", defect.msg)
   server.clearClosedSocketTombstones()
 
+## Return how many tracked connections one keepalive tick examines when a sweep is spread over ticks.
+func wsKeepaliveBatchSize*(total: int, staggerTicks: int): int =
+  if total <= 0:
+    return 0
+  if staggerTicks <= 1:
+    return total
+  max(1, (total + staggerTicks - 1) div staggerTicks)
+
+## Return the timer period that spreads one full keepalive sweep over the given number of ticks.
+func wsKeepaliveTickIntervalMs*(intervalMs: int, staggerTicks: int): int =
+  if intervalMs <= 0:
+    return 0
+  if staggerTicks <= 1:
+    return intervalMs
+  max(1, intervalMs div staggerTicks)
+
+## Return the requested websocket coalesce frame limit when it is 8, 16, or 32, otherwise the fallback.
+func normalizeWsWriteCoalesceMaxFrames*(frames: int, fallback: int): int =
+  if frames == 8 or frames == 16 or frames == 32:
+    frames
+  else:
+    fallback
+
 proc runWsKeepalive(server: HttpServer) {.inline.} =
   if server == nil or server.websockets.len == 0:
     if server != nil:
@@ -10189,8 +10361,9 @@ proc runWsKeepalive(server: HttpServer) {.inline.} =
     server.wsKeepaliveCursor = 0
 
   let initialLen = server.websockets.len
+  let batchLimit = wsKeepaliveBatchSize(initialLen, server.options.wsKeepaliveStaggerTicks)
   var processed = 0
-  while processed < initialLen and server.websockets.len > 0:
+  while processed < batchLimit and server.websockets.len > 0:
     if server.wsKeepaliveCursor >= server.websockets.len:
       server.wsKeepaliveCursor = 0
     let idx = server.wsKeepaliveCursor
@@ -10241,8 +10414,8 @@ proc runMacosFallbackTimers(server: HttpServer) {.inline, used.} =
           server.emitServerPanic("internalTimerCallback", err.msg)
         except Defect as defect:
           server.emitServerPanic("internalTimerCallback_defect", defect.msg)
-    let wsInterval = server.options.wsKeepaliveInterval
-    if server.wsKeepaliveTimer == nil and wsInterval > 0 and (server.macosWsKeepaliveLastMs == 0 or (nowMs - server.macosWsKeepaliveLastMs) >= int64(wsInterval)):
+    let wsTickMs = wsKeepaliveTickIntervalMs(server.options.wsKeepaliveInterval, server.options.wsKeepaliveStaggerTicks)
+    if server.wsKeepaliveTimer == nil and wsTickMs > 0 and (server.macosWsKeepaliveLastMs == 0 or (nowMs - server.macosWsKeepaliveLastMs) >= int64(wsTickMs)):
       server.macosWsKeepaliveLastMs = nowMs
       runWsKeepalive(server)
   else:
@@ -13334,6 +13507,7 @@ proc defaultServerOptions*(): ServerOptions =
     maxConnections: DefaultMaxConnections,
     maxPendingBytesPerSocket: DefaultMaxPendingBytesPerSocket,
     wsKeepaliveInterval: DefaultWsKeepaliveInterval,
+    wsKeepaliveStaggerTicks: DefaultWsKeepaliveStaggerTicks,
     wsIdleTimeoutSeconds: DefaultWsIdleTimeoutSeconds,
     wsMaxBackpressure: DefaultWsMaxBackpressure,
     wsBackpressureHighWaterBytes: 0,
@@ -13880,6 +14054,17 @@ proc setWsWriteCoalesceLimits*(server: HttpServer, maxBytes: int, maxFrames: int
   ## Configure websocket queued-write coalescing bounds.
   server.options.wsWriteCoalesceMaxBytes = max(0, maxBytes)
   server.options.wsWriteCoalesceMaxFrames = max(0, maxFrames)
+
+## Configure how many timer ticks one full websocket keepalive sweep is spread over
+proc setWsKeepaliveStagger*(server: HttpServer, staggerTicks: int) =
+  ## Spread keepalive pings over this many timer ticks; zero restores one ping burst per tick.
+  server.options.wsKeepaliveStaggerTicks = max(0, staggerTicks)
+
+## Configure the websocket coalesce frame limit, accepting only 8, 16, or 32
+proc setWsWriteCoalesceMaxFrames*(server: HttpServer, maxFrames: int) =
+  ## Set websocket coalesce frame limit to 8, 16, or 32, keeping the current limit otherwise.
+  server.options.wsWriteCoalesceMaxFrames = normalizeWsWriteCoalesceMaxFrames(
+    maxFrames, server.options.wsWriteCoalesceMaxFrames)
 
 ## Configure the TLS header and body flatten threshold in bytes
 proc setTlsFlattenThreshold*(server: HttpServer, bytes: int) =
@@ -14675,13 +14860,13 @@ proc listen*(server: HttpServer, host: string, port: int, callback: proc(success
     bindTimerServer(server.dateHeaderTimer, server)
     us_timer_set(server.dateHeaderTimer, onDateHeaderTimerFire, 1000.cint, 1000.cint)
 
-  let wsInterval = server.options.wsKeepaliveInterval
+  let wsTickMs = wsKeepaliveTickIntervalMs(server.options.wsKeepaliveInterval, server.options.wsKeepaliveStaggerTicks)
 
-  if wsInterval > 0:
+  if wsTickMs > 0:
     server.wsKeepaliveTimer = us_create_timer(server.loop, 0, sizeof(pointer).cuint)
     if server.wsKeepaliveTimer != nil:
       bindTimerServer(server.wsKeepaliveTimer, server)
-      us_timer_set(server.wsKeepaliveTimer, onWsKeepaliveFire, wsInterval.cint, wsInterval.cint)
+      us_timer_set(server.wsKeepaliveTimer, onWsKeepaliveFire, wsTickMs.cint, wsTickMs.cint)
 
   # Poll signal flag from inside the event loop to keep shutdown operations safe.
   if server.options.gracefulShutdown:

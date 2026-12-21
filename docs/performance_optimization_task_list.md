@@ -45,10 +45,11 @@ The direct-send/writev fast path closes most of the previous io_uring throughput
   - Expected impact: High for plaintext and small JSON/template responses.
   - Risk: Medium. Must preserve partial-write/backpressure semantics and close-on-error behavior.
 
-- [debate] `PERF-IOU-002` Rework the io_uring loop wait policy.
-  - Evidence: `io_loop.c` calls `io_uring_submit_and_wait(&loop->ring, 1)` every loop iteration. Under sustained traffic this can force a wait-oriented loop even when work can be submitted and drained in larger batches.
+- [done] `PERF-IOU-002` Rework the io_uring loop wait policy.
+  - Evidence: `io_loop.c` called `io_uring_submit_and_wait(&loop->ring, 1)` every loop iteration. Under sustained traffic this can force a wait-oriented loop even when work can be submitted and drained in larger batches.
   - Expected impact: Medium to high for high concurrency and pipelined loads.
   - Risk: Medium/high. Event-loop fairness, timers, async wakeups, and close cleanup need regression coverage.
+  - Status: decision — `submit_and_wait(1)` is not the bottleneck. The drain already processes every available CQE per iteration, and the wait synchronizes freshly armed SQEs (multishot recv/accept, timer and wakeup re-arms) before the drain; the direct-send fast path in `PERF-IOU-001` already bypasses SQE/CQE for most writes. A peek-first variant is implemented behind `LIBUS_IO_URING_BATCH_WAIT` (top-level `IOURING_BATCH_WAIT`, default `0`): when the CQ is non-empty it uses `io_uring_submit` or no submit at all, and blocks only when the CQ is empty. Measured live (liburing 2.15, kernel 7.3, `make bench USOCKETS_BACKEND=io_uring`, threaded 4, `wrk -t4 -c200 -d10s --latency /plaintext`, 2 reps each, knob 0 re-run after knob 1 to exclude ordering drift): knob 0 = 701,950–711,862 req/s, p99 325–351us; knob 1 = 667,071–671,450 req/s, p99 461–462us — about 6% slower with worse tail, so the default stays on the legacy wait. Do not enable `IOURING_BATCH_WAIT=1` without a workload that shows the opposite; re-check only under pipelined or higher-concurrency loads where CQ-ready iterations dominate.
 
 - [done] `PERF-IOU-003` Make io_uring ring entries and receive buffer size explicit benchmark variables.
   - Evidence: ring entries are hardcoded at `2048`; receive buffer size is `MAX_MESSAGE_LEN` from backend headers, while Makefile only exposes max connections and receive buffer count.

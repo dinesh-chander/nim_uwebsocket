@@ -456,8 +456,7 @@ proc ensureFastSetStringCapacity(storage: FastSetStringNimStorage, targetCount: 
   elif storage.used > storage.rebuildAt:
     rehashFastSetStringNim(storage, storage.count)
 
-proc rehashFastSetStringNim(storage: FastSetStringNimStorage, newCap: int) =
-  let targetCap = desiredFastSetStringNimCap(max(1, newCap))
+proc rehashFastSetStringNimAtCap(storage: FastSetStringNimStorage, targetCap: int) =
   let oldCtrl = storage.ctrl
   let oldEntries = storage.entries
   let oldCap = storage.capacity
@@ -497,6 +496,9 @@ proc rehashFastSetStringNim(storage: FastSetStringNimStorage, newCap: int) =
 
   c_free(oldCtrl)
   c_free(oldEntries)
+
+proc rehashFastSetStringNim(storage: FastSetStringNimStorage, newCap: int) =
+  rehashFastSetStringNimAtCap(storage, desiredFastSetStringNimCap(max(1, newCap)))
 
 proc reserveFastSetString(storage: FastSetStringNimStorage, n: int): bool =
   if storage == nil or n < 0:
@@ -608,6 +610,12 @@ proc exclFastSetString(storage: FastSetStringNimStorage, key: string): bool =
   swSetCtrl(storage, idx, FastSetCtrlDeleted)
   if storage.count == 0:
     clearFastSetString(storage)
+  elif storage.capacity > FastSetSwGroupSize and storage.used > storage.count * 3:
+    # Tombstones (used - count) exceed twice the live entries: rebuild
+    # in place at the same capacity, clearing tombstones without a
+    # shrink/grow rehash cycle for the next inserts. Rehashing
+    # moves entries (arena pointers unchanged), so string views stay valid.
+    rehashFastSetStringNimAtCap(storage, storage.capacity)
   else:
     maybeCompactFastSetStringArena(storage)
   true
@@ -624,6 +632,12 @@ proc exclFastSetRaw(storage: FastSetStringNimStorage, keyPtr: pointer, keyLen: i
   swSetCtrl(storage, idx, FastSetCtrlDeleted)
   if storage.count == 0:
     clearFastSetString(storage)
+  elif storage.capacity > FastSetSwGroupSize and storage.used > storage.count * 3:
+    # Tombstones (used - count) exceed twice the live entries: rebuild
+    # in place at the same capacity, clearing tombstones without a
+    # shrink/grow rehash cycle for the next inserts. Rehashing
+    # moves entries (arena pointers unchanged), so string views stay valid.
+    rehashFastSetStringNimAtCap(storage, storage.capacity)
   else:
     maybeCompactFastSetStringArena(storage)
   true

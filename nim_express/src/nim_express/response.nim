@@ -14,6 +14,26 @@ import offload
 
 export types
 
+# SIMD scan gates for the escape helpers below, mirroring
+# `fastjsonScanUseSse2` / `fastjsonScanUseNeon`: SSE2 is amd64-baseline
+# (gcc/clang only), NEON is arm64; everything else uses the scalar/SWAR
+# fallback. Define `nimExpressEscapePortable` to force the fallback.
+const
+  htmlEscapeUseSse2 = defined(amd64) and (defined(gcc) or defined(clang)) and
+    not defined(js) and not defined(vcc) and not defined(nimExpressEscapePortable)
+    ## True when the SSE2 HTML/JSON escape scan is compiled in.
+  htmlEscapeUseNeon = (defined(arm64) or defined(aarch64)) and
+    (defined(gcc) or defined(clang)) and not defined(js) and
+    not defined(nimExpressEscapePortable)
+    ## True when the NEON HTML/JSON escape scan is compiled in.
+  htmlEscapeUseSimd = htmlEscapeUseSse2 or htmlEscapeUseNeon
+    ## True when any SIMD escape scan is compiled in.
+
+when htmlEscapeUseSse2:
+  import nimsimd/sse2
+when htmlEscapeUseNeon:
+  import nimsimd/neon
+
 when defined(singleThread):
   var cachedDateLine: string
   var cachedDateSecond: int64
@@ -1215,58 +1235,119 @@ proc appendCopy(buf: var string, src: string, startPos, length: int) {.inline.} 
   else:
     copyMem(addr buf[dstPos], unsafeAddr src[startPos], length)
 
+template isHtmlEscapeByte(c: char): bool =
+  c == '&' or c == '<' or c == '>' or c == '"' or c == '\''
+
+template isJsonEscapeByte(c: char): bool =
+  ord(c) < 0x20 or c == '"' or c == '\\'
+
+proc nextHtmlEscapeByte(value: string, start: int): int {.inline.} =
+  ## Index of the first HTML-special byte (`&`, `<`, `>`, `"`, `'`) at or
+  ## after `start`, or `value.len` when none. SIMD tests 16 bytes per
+  ## vector; only the terminating chunk is resolved scalarly.
+  let vlen = value.len
+  var idx = start
+  when htmlEscapeUseSse2:
+    let amp = mm_set1_epi8(0x26'u8)
+    let lt = mm_set1_epi8(0x3c'u8)
+    let gt = mm_set1_epi8(0x3e'u8)
+    let quote = mm_set1_epi8(0x22'u8)
+    let squote = mm_set1_epi8(0x27'u8)
+    while idx + 16 <= vlen:
+      let d = mm_loadu_si128(cast[ptr uint64](unsafeAddr value[idx]))
+      let u = mm_or_si128(mm_or_si128(mm_or_si128(mm_or_si128(
+          mm_cmpeq_epi8(d, amp), mm_cmpeq_epi8(d, lt)),
+          mm_cmpeq_epi8(d, gt)), mm_cmpeq_epi8(d, quote)),
+          mm_cmpeq_epi8(d, squote))
+      var m = mm_movemask_epi8(u)
+      if m != 0:
+        var b = 0
+        while (m and 1) == 0: m = m shr 1; inc b
+        return idx + b
+      idx += 16
+  elif htmlEscapeUseNeon:
+    while idx + 16 <= vlen:
+      let d = vld1q_u8(unsafeAddr value[idx])
+      let u = vorrq_u8(vorrq_u8(vorrq_u8(vorrq_u8(
+          vceqq_u8(d, vdupq_n_u8(0x26'u8)), vceqq_u8(d, vdupq_n_u8(0x3c'u8))),
+          vceqq_u8(d, vdupq_n_u8(0x3e'u8))), vceqq_u8(d, vdupq_n_u8(0x22'u8))),
+          vceqq_u8(d, vdupq_n_u8(0x27'u8)))
+      if vmaxvq_u8(u) != 0:
+        var j = 0
+        while j < 16:
+          if isHtmlEscapeByte(value[idx + j]): return idx + j
+          inc j
+      idx += 16
+  while idx < vlen:
+    if isHtmlEscapeByte(value[idx]):
+      return idx
+    inc idx
+  vlen
+
+proc nextJsonEscapeByte(value: string, start: int): int {.inline.} =
+  ## Index of the first JSON-unsafe byte (control byte, `"`, or `\\`) at
+  ## or after `start`, or `value.len` when none. Same predicate as the
+  ## fastjson safety scan; bytes >= 0x80 are safe and copied verbatim.
+  let vlen = value.len
+  var idx = start
+  when htmlEscapeUseSse2:
+    let qv = mm_set1_epi8(0x22'u8)
+    let sv = mm_set1_epi8(0x5c'u8)
+    let cv = mm_set1_epi8(0x1f'u8)
+    while idx + 16 <= vlen:
+      let d = mm_loadu_si128(cast[ptr uint64](unsafeAddr value[idx]))
+      let u = mm_or_si128(mm_or_si128(mm_cmpeq_epi8(d, qv), mm_cmpeq_epi8(d, sv)),
+                          mm_cmpeq_epi8(mm_min_epu8(d, cv), d))
+      var m = mm_movemask_epi8(u)
+      if m != 0:
+        var b = 0
+        while (m and 1) == 0: m = m shr 1; inc b
+        return idx + b
+      idx += 16
+  elif htmlEscapeUseNeon:
+    while idx + 16 <= vlen:
+      let d = vld1q_u8(unsafeAddr value[idx])
+      let u = vorrq_u8(vorrq_u8(vcltq_u8(d, vdupq_n_u8(0x20'u8)),
+                                 vceqq_u8(d, vdupq_n_u8(0x22'u8))),
+                       vceqq_u8(d, vdupq_n_u8(0x5c'u8)))
+      if vmaxvq_u8(u) != 0:
+        var j = 0
+        while j < 16:
+          if isJsonEscapeByte(value[idx + j]): return idx + j
+          inc j
+      idx += 16
+  while idx < vlen:
+    if isJsonEscapeByte(value[idx]):
+      return idx
+    inc idx
+  vlen
+
 ## Append ``s`` to the ``JsonBuilder`` buffer with JSON string escaping.
 proc addEscaped*(b: var JsonBuilder, s: string) =
   ## Add string with JSON escaping
   b.buf.add('"')
-  var copyStart = 0
   var i = 0
-
-  template flushCopy() =
-    if i > copyStart:
-      appendCopy(b.buf, s, copyStart, i - copyStart)
-
   while i < s.len:
-    let c = s[i]
-    if (cast[uint8](c) and 0b1000_0000'u8) == 0'u8:
-      case c
-      of '"':
-        flushCopy()
-        b.buf.add("\\\"")
-        inc i
-        copyStart = i
-      of '\\':
-        flushCopy()
-        b.buf.add("\\\\")
-        inc i
-        copyStart = i
-      of '\n':
-        flushCopy()
-        b.buf.add("\\n")
-        inc i
-        copyStart = i
-      of '\r':
-        flushCopy()
-        b.buf.add("\\r")
-        inc i
-        copyStart = i
-      of '\t':
-        flushCopy()
-        b.buf.add("\\t")
-        inc i
-        copyStart = i
-      else:
-        if ord(c) < 0x20:
-          flushCopy()
-          b.addJsonUnicodeEscape(c)
-          inc i
-          copyStart = i
-        else:
-          inc i
+    let hit = nextJsonEscapeByte(s, i)
+    if hit >= s.len:
+      appendCopy(b.buf, s, i, s.len - i)
+      break
+    if hit > i:
+      appendCopy(b.buf, s, i, hit - i)
+    case s[hit]
+    of '"':
+      b.buf.add("\\\"")
+    of '\\':
+      b.buf.add("\\\\")
+    of '\n':
+      b.buf.add("\\n")
+    of '\r':
+      b.buf.add("\\r")
+    of '\t':
+      b.buf.add("\\t")
     else:
-      inc i
-
-  flushCopy()
+      b.addJsonUnicodeEscape(s[hit])
+    i = hit + 1
   b.buf.add('"')
 
 ## Append an escaped JSON string key followed by a colon.
@@ -1910,48 +1991,35 @@ proc getTemplatePlan(cacheKey: string, content: string): TemplatePlan =
     templatePlanCacheBytes += entryBytes
   plan
 
-proc escapeHtml(value: string): string =
-  var needsEscape = false
-  for c in value:
-    if c == '&' or c == '<' or c == '>' or c == '"' or c == '\'':
-      needsEscape = true
-      break
-  if not needsEscape:
-    return value
-
-  result = newStringOfCap(value.len + 8)
-  for c in value:
-    case c
-    of '&': result.add("&amp;")
-    of '<': result.add("&lt;")
-    of '>': result.add("&gt;")
-    of '"': result.add("&quot;")
-    of '\'': result.add("&#39;")
-    else: result.add(c)
-
 proc escapeHtmlTo(buf: var string, value: string) {.inline.} =
-  var needsEscape = false
-  for c in value:
-    if c == '&' or c == '<' or c == '>' or c == '"' or c == '\'':
-      needsEscape = true
+  # Single pass: `nextHtmlEscapeByte` finds the next special byte (SIMD
+  # scan over clean spans), safe spans are bulk-copied, and only the
+  # special byte itself is expanded.
+  var i = 0
+  while i < value.len:
+    let hit = nextHtmlEscapeByte(value, i)
+    if hit >= value.len:
+      appendCopy(buf, value, i, value.len - i)
       break
-  if not needsEscape:
-    buf.add(value)
-    return
-  for c in value:
-    case c
+    if hit > i:
+      appendCopy(buf, value, i, hit - i)
+    case value[hit]
     of '&': buf.add("&amp;")
     of '<': buf.add("&lt;")
     of '>': buf.add("&gt;")
     of '"': buf.add("&quot;")
     of '\'': buf.add("&#39;")
-    else: buf.add(c)
+    else: discard
+    i = hit + 1
+
+proc escapeHtml(value: string): string =
+  if nextHtmlEscapeByte(value, 0) >= value.len:
+    return value
+  result = newStringOfCap(value.len + 8)
+  escapeHtmlTo(result, value)
 
 proc needsHtmlEscape(value: string): bool {.inline.} =
-  for c in value:
-    if c == '&' or c == '<' or c == '>' or c == '"' or c == '\'':
-      return true
-  false
+  nextHtmlEscapeByte(value, 0) < value.len
 
 when defined(singleThread):
   var renderBuf: string

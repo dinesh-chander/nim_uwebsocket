@@ -249,3 +249,57 @@ suite "Config loading":
     check webApp.server.options.wsDynamicBackpressureEnabled
     check webApp.server.options.wsBackpressureHighWaterBytes == 26_843
     check webApp.server.options.wsBackpressureHighWaterAction == bhwDropNewest
+
+  test "websocket keepalive stagger and coalesce frames load from json and env":
+    let path = tempConfigPath("nim_express_cfg_ws_stagger")
+    defer:
+      if fileExists(path):
+        removeFile(path)
+    writeFile(path, """{ "websocket": { "keepaliveStaggerTicks": 6, "writeCoalesceMaxFrames": 16 } }""")
+    let envKeys = [
+      "NIM_EXPRESS_WS_KEEPALIVE_STAGGER_TICKS",
+      "NIM_EXPRESS_WS_WRITE_COALESCE_MAX_FRAMES",
+      "NIM_EXPRESS_WS_WRITE_COALESCE_MAX_BYTES"
+    ]
+    let saved = snapshotEnv(envKeys)
+    defer:
+      restoreEnv(saved)
+    for key in envKeys:
+      delEnv(key)
+    let jsonCfg = loadAppEnvConfig(path)
+    check jsonCfg.wsKeepaliveStaggerTicks == 6
+    check jsonCfg.wsWriteCoalesceMaxFrames == 16
+
+    putEnv("NIM_EXPRESS_WS_KEEPALIVE_STAGGER_TICKS", "30")
+    putEnv("NIM_EXPRESS_WS_WRITE_COALESCE_MAX_FRAMES", "32")
+    putEnv("NIM_EXPRESS_WS_WRITE_COALESCE_MAX_BYTES", "131072")
+    let envCfg = loadAppEnvConfig(path)
+    check envCfg.wsKeepaliveStaggerTicks == 30
+    check envCfg.wsWriteCoalesceMaxFrames == 32
+    check envCfg.wsWriteCoalesceMaxBytes == 131072
+
+  test "unsupported ws coalesce frame env values keep the current limit":
+    let path = tempConfigPath("nim_express_cfg_ws_coalesce_invalid")
+    defer:
+      if fileExists(path):
+        removeFile(path)
+    writeFile(path, """{ "websocket": { "writeCoalesceMaxFrames": 16 } }""")
+    let envKeys = ["NIM_EXPRESS_WS_WRITE_COALESCE_MAX_FRAMES"]
+    let saved = snapshotEnv(envKeys)
+    defer:
+      restoreEnv(saved)
+    putEnv("NIM_EXPRESS_WS_WRITE_COALESCE_MAX_FRAMES", "7")
+    check loadAppEnvConfig(path).wsWriteCoalesceMaxFrames == 16
+    putEnv("NIM_EXPRESS_WS_WRITE_COALESCE_MAX_FRAMES", "256")
+    check loadAppEnvConfig(path).wsWriteCoalesceMaxFrames == 16
+    delEnv("NIM_EXPRESS_WS_WRITE_COALESCE_MAX_FRAMES")
+    check loadAppEnvConfig(path).wsWriteCoalesceMaxFrames == 16
+
+  test "apply config propagates keepalive stagger and coalesce frames":
+    let webApp = newExpressApp()
+    var cfg = defaultAppEnvConfig()
+    cfg.wsKeepaliveStaggerTicks = 12
+    cfg.wsWriteCoalesceMaxFrames = 8
+    webApp.applyAppEnvConfig(cfg)
+    check webApp.server.options.wsKeepaliveStaggerTicks == 12
+    check webApp.server.options.wsWriteCoalesceMaxFrames == 8

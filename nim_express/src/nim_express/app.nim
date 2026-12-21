@@ -884,6 +884,10 @@ proc setMaxPendingBytesPerSocket*(app: ExpressApp, bytes: int) =
 proc setWsKeepaliveInterval*(app: ExpressApp, intervalMs: int) =
   app.server.options.wsKeepaliveInterval = max(0, intervalMs)
 
+## Spread WebSocket keepalive pings over the given number of timer ticks.
+proc setWsKeepaliveStagger*(app: ExpressApp, staggerTicks: int) =
+  app.server.setWsKeepaliveStagger(staggerTicks)
+
 ## Set the WebSocket idle timeout in seconds.
 proc setWsIdleTimeout*(app: ExpressApp, seconds: int) =
   app.server.setWsIdleTimeout(seconds)
@@ -954,6 +958,10 @@ proc setWsCompressionBackpressureBypass*(app: ExpressApp, bytes: int) =
 ## Set the max bytes and frames coalesced per WebSocket write.
 proc setWsWriteCoalesceLimits*(app: ExpressApp, maxBytes: int, maxFrames: int) =
   app.server.setWsWriteCoalesceLimits(maxBytes, maxFrames)
+
+## Set the WebSocket coalesce frame limit, accepting only 8, 16, or 32.
+proc setWsWriteCoalesceMaxFrames*(app: ExpressApp, maxFrames: int) =
+  app.server.setWsWriteCoalesceMaxFrames(maxFrames)
 
 ## Tune WebSocket socket recv/send buffers and notsent low-water mark.
 proc setWsSocketTunables*(
@@ -1308,6 +1316,13 @@ proc applyRuntimeTunablesFromEnv*(app: ExpressApp) {.gcsafe.} =
   let wsNotsentLowat = parseEnvInt("NIM_EXPRESS_WS_NOTSENT_LOWWATER", app.server.options.wsSocketNotSentLowWaterBytes)
   app.setWsSocketTunables(wsRecvBuf, wsSndBuf, wsNotsentLowat)
   app.setWsKeepaliveInterval(parseEnvInt("NIM_EXPRESS_WS_KEEPALIVE_INTERVAL_MS", app.server.options.wsKeepaliveInterval))
+  app.setWsKeepaliveStagger(parseEnvInt("NIM_EXPRESS_WS_KEEPALIVE_STAGGER_TICKS", app.server.options.wsKeepaliveStaggerTicks))
+  let wsCoalesceFrames = normalizeWsWriteCoalesceMaxFrames(
+    parseEnvInt("NIM_EXPRESS_WS_WRITE_COALESCE_MAX_FRAMES", app.server.options.wsWriteCoalesceMaxFrames),
+    app.server.options.wsWriteCoalesceMaxFrames)
+  app.setWsWriteCoalesceLimits(
+    parseEnvInt("NIM_EXPRESS_WS_WRITE_COALESCE_MAX_BYTES", app.server.options.wsWriteCoalesceMaxBytes),
+    wsCoalesceFrames)
   app.setWsIdleTimeout(parseEnvInt("NIM_EXPRESS_WS_IDLE_TIMEOUT_SEC", app.server.options.wsIdleTimeoutSeconds))
   app.setWsMaxBackpressure(parseEnvInt("NIM_EXPRESS_WS_MAX_BACKPRESSURE_BYTES", app.server.options.wsMaxBackpressure))
   app.setWsBackpressureHighWater(parseEnvInt(
@@ -1410,6 +1425,7 @@ proc applyAppEnvConfig*(app: ExpressApp, cfg: AppEnvConfig) =
     cooldownRequests = cfg.overloadAdaptiveCooldownRequests
   )
   app.setWsKeepaliveInterval(cfg.wsKeepaliveIntervalMs)
+  app.setWsKeepaliveStagger(cfg.wsKeepaliveStaggerTicks)
   app.setWsIdleTimeout(cfg.wsIdleTimeoutSeconds)
   app.setWsMaxBackpressure(cfg.wsMaxBackpressureBytes)
   app.setWsBackpressureHighWater(cfg.wsBackpressureHighWaterBytes)
@@ -3877,6 +3893,17 @@ proc setupHandlers(app: ExpressApp) =
   let hasBeforeHandlerAdv = app.hasBeforeHandlerAdvice
   let hasAfterHandlerAdv = app.hasAfterHandlerAdvice
   let hasRouteMatchHook = app.hasRouteMatchedHook
+  # Bare static fast path: no middleware, hooks, advices, or error hooks
+  # registered anywhere, so a static sync route can run its handler
+  # directly, skipping the sync-middleware gate, async handoff checks,
+  # and handler-stall bookkeeping. Any registration disables it.
+  let bareSyncFastPath =
+    not hasMiddlewares and not hasStartHook and not hasEndHook and
+    not hasBeforeRouteAdvice and not hasBeforeHandlerAdv and not hasAfterHandlerAdv and
+    not hasRouteMatchHook and app.errorHook == nil and app.inspectorHook == nil and
+    app.panicHook == nil and app.errorAdvices.len == 0 and
+    app.compiledBaseSyncMiddlewares.len == 0 and app.syncMiddlewares.len == 0 and
+    app.orderedMiddlewares.len == 0
   let router = app.router
   var syncReqCache: Request = nil
   var syncResCache: Response = nil
@@ -3944,8 +3971,30 @@ proc setupHandlers(app: ExpressApp) =
       if not continueAfterAdvice and not res.finished:
         app.emitSafeErrorHook("class=before_route_match_stall path=" & req.path)
         res.serverError()
+      # Bare path: static sync route with no route-level middleware.
+      # `bareSyncFastPath` guarantees no hooks/advices exist to notify,
+      # so a handler failure is just `serverError` (as in the inline
+      # path below when hooks are nil). Dynamic routes fall through:
+      # `findRoute` already materialized their params, and the general
+      # path preserves middleware/hook semantics for them.
+      var bareHandled = false
+      if bareSyncFastPath and continueAfterAdvice and not res.finished and
+         matchedRoute != nil and not matchedRoute.isDynamic and
+         matchedRoute.kind == rkSync and matchedRoute.middlewares.len == 0 and
+         matchedRoute.syncMiddlewares.len == 0 and
+         matchedRoute.compiledMiddlewares.len == 0 and
+         matchedRoute.compiledSyncMiddlewares.len == 0:
+        try:
+          matchedRoute.syncHandler(req, res)
+        except CatchableError:
+          if not res.finished:
+            res.serverError()
+        except Defect:
+          if not res.finished:
+            res.serverError()
+        bareHandled = true
       var syncMiddlewareOk = true
-      if continueAfterAdvice and not res.finished and app.allBaseSyncMiddlewares:
+      if not bareHandled and continueAfterAdvice and not res.finished and app.allBaseSyncMiddlewares:
         if matchedRoute != nil and matchedRoute.allMiddlewaresSync and
            matchedRoute.compiledSyncMiddlewares.len > 0:
           syncMiddlewareOk = runSyncMiddlewares(app, req, res, matchedRoute.compiledSyncMiddlewares)
@@ -3955,7 +4004,9 @@ proc setupHandlers(app: ExpressApp) =
           app.emitSafeErrorHook("class=middleware_stall path=" & req.path)
           res.serverError()
       let handedOffAsync =
-        if continueAfterAdvice and syncMiddlewareOk and not res.finished:
+        if bareHandled:
+          false
+        elif continueAfterAdvice and syncMiddlewareOk and not res.finished:
           if matchedRoute != nil and not hasBeforeHandlerAdv and not hasAfterHandlerAdv:
             if matchedRoute.kind == rkSync:
               try:
@@ -4016,7 +4067,7 @@ proc setupHandlers(app: ExpressApp) =
             app.handleRequestSyncMatched(req, res, matchedRoute)
         else:
           false
-      if not handedOffAsync and continueAfterAdvice and syncMiddlewareOk and
+      if not handedOffAsync and not bareHandled and continueAfterAdvice and syncMiddlewareOk and
          matchedRoute != nil and not res.finished:
         app.emitSafeErrorHook("class=handler_stall path=" & req.path)
         res.serverError()
