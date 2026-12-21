@@ -1,6 +1,6 @@
-# Optional SIMD scan (nimsimd) for `isLowercaseAscii`: full 16-byte
-# chunks test the A-Z range vectorially, the scalar tail keeps the
-# original predicate. Gates key off the target CPU, not hostCPU.
+## Optional SIMD scan (nimsimd) for `isLowercaseAscii`: full 16-byte
+## chunks test the A-Z range vectorially, the scalar tail keeps the
+## original predicate. Gates key off the target CPU, not hostCPU.
 const http2UseSse2* =
   defined(amd64) and
   (defined(gcc) or defined(clang)) and

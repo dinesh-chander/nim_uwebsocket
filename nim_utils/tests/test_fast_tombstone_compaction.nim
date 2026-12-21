@@ -75,6 +75,55 @@ suite "fast_map/fast_set tombstone compaction":
     check map.len == 717
     map.close()
 
+  test "generic map delete-time compaction keeps capacity stable under churn":
+    let map = newFastMap[int]()
+    for i in 0 ..< 2048:
+      check map.put("key-" & $i, i)
+    let cap0 = map.capacity
+    check cap0 > 0
+    for i in 0 ..< 1843:
+      check map.del("key-" & $i)
+    check map.capacity == cap0
+    check map.len == 205
+    # Repeated insert/delete cycles must not double capacity each round.
+    for cycle in 1 .. 5:
+      for i in 0 ..< 512:
+        check map.put("cycle" & $cycle & "-" & $i, i)
+      for i in 0 ..< 512:
+        check map.del("cycle" & $cycle & "-" & $i)
+      check map.capacity == cap0
+      check map.len == 205
+      for i in 1843 ..< 2048:
+        check map.get("key-" & $i, -1) == i
+    map.close()
+
+  test "set survives delete-time compaction via raw exclView and exclC":
+    let setObj = newFastSet()
+    for i in 0 ..< 2048:
+      check setObj.incl("key-" & $i)
+    # Delete 90% through the raw paths only, past the used > 3*count trigger.
+    for i in 0 ..< 1000:
+      check setObj.exclView(fast_set.toFastStringView("key-" & $i))
+    for i in 1000 ..< 1843:
+      let key = "key-" & $i
+      check setObj.exclC(cstring(key))
+    check setObj.len == 205
+    for i in 1843 ..< 2048:
+      check setObj.contains("key-" & $i)
+      check setObj.containsView(fast_set.toFastStringView("key-" & $i))
+    for i in 0 ..< 1843:
+      check not setObj.contains("key-" & $i)
+    # Fresh inserts through raw paths still work after compaction.
+    for i in 0 ..< 512:
+      check setObj.inclView(fast_set.toFastStringView("new-" & $i))
+    for i in 512 ..< 1024:
+      let key = "new-" & $i
+      check setObj.inclC(cstring(key))
+    check setObj.len == 205 + 1024
+    for i in 0 ..< 1024:
+      check setObj.contains("new-" & $i)
+    setObj.close()
+
   test "set survives delete-time compaction via string and view keys":
     let setObj = newFastSet()
     for i in 0 ..< 2048:

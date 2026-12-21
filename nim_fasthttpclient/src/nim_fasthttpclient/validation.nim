@@ -1,8 +1,8 @@
-# Optional SIMD byte-set scans (nimsimd) for the validators below:
-# full 16-byte chunks are tested vectorially and the scalar tail
-# (fewer than 16 bytes) keeps the original per-byte predicate, so
-# results are identical on every backend. Gates key off the target
-# CPU, not hostCPU; i386 is excluded because SSE2 is not baseline.
+## Optional SIMD byte-set scans (nimsimd) for the validators below:
+## full 16-byte chunks are tested vectorially and the scalar tail
+## (fewer than 16 bytes) keeps the original per-byte predicate, so
+## results are identical on every backend. Gates key off the target
+## CPU, not hostCPU; i386 is excluded because SSE2 is not baseline.
 const validationUseSse2* =
   defined(amd64) and
   (defined(gcc) or defined(clang)) and

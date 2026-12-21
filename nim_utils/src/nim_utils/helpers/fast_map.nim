@@ -1323,8 +1323,12 @@ proc findFastMapNimFoundIdx[V](storage: FastMapNimStorage[V], key: string, hash:
     stride += SwGroupSize
     offset = (offset + stride) and mask
 
-proc rehashFastMapNim[V](storage: FastMapNimStorage[V], newCap: int) =
-  let targetCap = desiredFastMapNimCap(max(1, newCap))
+proc rehashFastMapNimAtCap[V](storage: FastMapNimStorage[V], targetCap: int) =
+  # Rebuild at exactly `targetCap` slots (a power of two >= 16), preserving
+  # live entries and their hashes. Delete-time compaction uses this so a
+  # rebuild never grows the table.
+  if targetCap < 16 or (targetCap and (targetCap - 1)) != 0:
+    raise newException(ValueError, "FastMap AtCap rehash needs a power-of-two capacity >= 16")
   let oldCtrl = move(storage.ctrl)
   let oldEntries = move(storage.entries)
   storage.ctrl = newSeq[uint8](targetCap)
@@ -1360,6 +1364,9 @@ proc rehashFastMapNim[V](storage: FastMapNimStorage[V], newCap: int) =
       inc storage.used
       inc storage.count
 
+proc rehashFastMapNim[V](storage: FastMapNimStorage[V], newCap: int) =
+  rehashFastMapNimAtCap(storage, desiredFastMapNimCap(max(1, newCap)))
+
 proc ensureFastMapNimCapacity[V](storage: FastMapNimStorage[V], targetCount: int) =
   if storage.entries.len == 0:
     rehashFastMapNim(storage, targetCount)
@@ -1368,7 +1375,8 @@ proc ensureFastMapNimCapacity[V](storage: FastMapNimStorage[V], targetCount: int
   if targetCount >= storage.growAt or storage.used >= storage.rebuildAt:
     rehashFastMapNim(storage, max(targetCount, storage.entries.len))
   elif storage.count * 4 < storage.used and storage.entries.len > 16:
-    rehashFastMapNim(storage, storage.entries.len)
+    # Tombstone cleanup only: rebuild at the current capacity, not 2x it.
+    rehashFastMapNimAtCap(storage, storage.entries.len)
 
 proc reserveFastMapNim[V](storage: FastMapNimStorage[V], n: int): bool =
   if storage == nil or n < 0:
@@ -1515,7 +1523,7 @@ proc delFastMapGeneric[V](storage: FastMapNimStorage[V], key: string): bool =
     # Tombstones (used - count) exceed twice the live entries: rebuild in place
     # at the same capacity, clearing tombstones. Same policy as the
     # string backend's delete-time compaction.
-    rehashFastMapNim(storage, storage.entries.len)
+    rehashFastMapNimAtCap(storage, storage.entries.len)
   true
 
 proc clearFastMapGeneric[V](storage: FastMapNimStorage[V]) =
@@ -1676,6 +1684,25 @@ proc len*[V](map: FastMap[V]): int {.inline.} =
   else:
     if map.storage.nimGenericStorage.isNil: 0
     else: lenFastMapNim(map.storage.nimGenericStorage)
+
+## Return the number of slots allocated for `map` (0 when unusable).
+proc capacity*[V](map: FastMap[V]): int {.inline.} =
+  if map == nil:
+    return 0
+  when V is string:
+    if map.storage.kind == fmskStringNim and map.storage.nimString != nil:
+      map.storage.nimString.capacity
+    else:
+      0
+  elif V is int64:
+    if (map.storage.kind == fmskInt64Nim or map.storage.kind == fmskInt64Arena) and
+        map.storage.nimString != nil:
+      map.storage.nimString.capacity
+    else:
+      0
+  else:
+    if map.storage.nimGenericStorage.isNil: 0
+    else: map.storage.nimGenericStorage.entries.len
 
 ## Reserve capacity for n entries; returns false for invalid maps or counts.
 proc reserve*[V](map: FastMap[V], n: int): bool {.inline.} =

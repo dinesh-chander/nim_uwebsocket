@@ -153,6 +153,43 @@ suite "SIMD header-scan equivalence":
         refEqualsAsciiNoCase(padded, 2, 2 + lit.len, lit)
       check equalsAsciiNoCase(padded, 2, 2 + lit.len - 1, lit) == false
 
+  test "equalsAsciiNoCase AVX2 lane path matches SWAR for n >= 32":
+    # `nocase_avx2_lanes` runs only at n >= 32 and hands the remainder
+    # to the SSE2 lane loop; exercise 32/33/48/64-byte literals, a
+    # mismatch at every position (including the second 32-byte lane
+    # and the AVX2->SSE2 handoff tail), and offset windows.
+    let longLiterals = @[
+      "abcdefghijklmnopqrstuvwxyz012345",        # 32
+      "abcdefghijklmnopqrstuvwxyz0123456",      # 33
+      "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijkl", # 48
+      "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz01", # 64
+      "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012", # 65
+    ]
+    for lit in longLiterals:
+      check lit.len >= 32
+      for variant in [lit, lit.toUpperAscii(),
+          lit.toUpperAscii()[0..<lit.len div 2] & lit[lit.len div 2..^1]]:
+        let data = toBytes(variant)
+        check equalsAsciiNoCase(data, 0, data.len, lit) == true
+        check equalsAsciiNoCase(data, 0, data.len, lit) ==
+          refEqualsAsciiNoCase(data, 0, data.len, lit)
+      for pos in 0 ..< lit.len:
+        var bad = lit.toUpperAscii()
+        bad[pos] = if bad[pos] == 'A': 'B' else: 'A'
+        let data = toBytes(bad)
+        check equalsAsciiNoCase(data, 0, data.len, lit) == false
+        check equalsAsciiNoCase(data, 0, data.len, lit) ==
+          refEqualsAsciiNoCase(data, 0, data.len, lit)
+      for offset in [0, 1, 2, 5, 31, 32]:
+        let padded = toBytes(repeat('X', offset) & lit.toUpperAscii() & "YY")
+        check equalsAsciiNoCase(padded, offset, offset + lit.len, lit) == true
+        check equalsAsciiNoCase(padded, offset, offset + lit.len, lit) ==
+          refEqualsAsciiNoCase(padded, offset, offset + lit.len, lit)
+        if lit.len > 32 and lit[32] != 'z':
+          var badPadded = padded
+          badPadded[offset + 32] = byte('Z')  # mismatch in the second AVX2 lane / handoff
+          check equalsAsciiNoCase(badPadded, offset, offset + lit.len, lit) == false
+
   test "hasValidHeaderValueBytes matches table predicate":
     let good = repeat("User-Agent: Mozilla/5.0 (X11; Linux x86_64) ", 4)
     let data = toBytes(good & "\t\x80\xff ~!@#")

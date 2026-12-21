@@ -49,6 +49,7 @@ when simdStrUseAvx2:
   # remainder and tail are x86-64 baseline, so they run unconditionally.
   {.emit: """
   #include <immintrin.h>
+  #include <cpuid.h>
   #include <stdint.h>
   #include <string.h>
 
@@ -84,20 +85,39 @@ when simdStrUseAvx2:
     return 1;
   }
 
+  /* __builtin_cpu_supports("avx2") checks CPUID AVX2/OSXSAVE and XCR0,
+   * but verify OS YMM state explicitly with xgetbv so the kernel is
+   * never reached on a host that only enables AVX in CPUID. */
+  static int simd_str_detect_avx2(void) {
+    if (!__builtin_cpu_supports("avx2")) return 0;
+    unsigned int eax, ebx, ecx, edx;
+    unsigned int sig = 0;
+    if (!__get_cpuid_max(0, &sig) || !__get_cpuid(1, &eax, &ebx, &ecx, &edx)) return 0;
+    if (!(edx & bit_OSXSAVE)) return 0;
+    unsigned int xcr0_lo, xcr0_hi;
+    __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
+    return ((xcr0_lo & 0x6u) == 0x6u) ? 1 : 0;
+  }
+
   int simd_str_has_avx2(void) {
-    /* Cache the CPU-feature check: it is idempotent, so the benign
-     * first-call race (two threads storing the same value) is harmless,
-     * and the cache removes a cpuid probe from every long-key compare. */
+    /* Atomically cached: first-call threads may each probe, but the
+     * store/load are ordered so no thread observes a stale -1 after
+     * another publishes the result, and the cache removes a cpuid
+     * probe from every long-key compare. */
     static int has_avx2 = -1;
-    if (has_avx2 < 0) has_avx2 = __builtin_cpu_supports("avx2") ? 1 : 0;
-    return has_avx2;
+    int cached = __atomic_load_n(&has_avx2, __ATOMIC_ACQUIRE);
+    if (cached >= 0) return cached;
+    int detected = simd_str_detect_avx2();
+    __atomic_store_n(&has_avx2, detected, __ATOMIC_RELEASE);
+    return detected;
   }
   """.}
   # Non-inline on purpose: the `{.emit.}` kernel above is emitted only
   # into this module's TU, so callers in other TUs (where `simdStrEquals`
   # is inlined) must call these one external functions, not the C helpers.
-  proc simdStrHasAvx2(): cint =
-    {.emit: [result, " = simd_str_has_avx2();"].}
+  ## True when the CPU and OS support AVX2 (checked atomically on first use).
+  proc simdStrHasAvx2*(): bool =
+    {.emit: [result, " = simd_str_has_avx2() != 0;"].}
   proc simdStrEqualsLong(a, b: pointer, n: int): cint =
     {.emit: [result, " = simd_str_equals_avx2(", a, ", ", b, ", ", n, ");"].}
 
@@ -187,7 +207,7 @@ when simdStrUseNeon:
 ## least `n` readable bytes (or `n == 0`).
 proc simdStrEquals*(a, b: pointer, n: int): bool {.inline.} =
   when simdStrUseAvx2:
-    if n > 16 and simdStrHasAvx2() != 0:
+    if n > 16 and simdStrHasAvx2():
       return simdStrEqualsLong(a, b, n) != 0
     simdStrEqualsSse2(a, b, n)
   elif simdStrUseSse2:

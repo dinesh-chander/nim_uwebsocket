@@ -2248,11 +2248,13 @@ when fastjsonScanUseNeon:
     vmaxvq_u8(u) != 0
 
 proc shortStringAllSafe(value: string): bool {.inline.} =
-  ## True iff `value` (len <= 16) needs no JSON escaping under the
-  ## conservative `swarNeedsEscape8` predicate (high-bit bytes count as
-  ## unsafe, so the slow path re-scans them with the exact predicate).
-  ## Exactly 16 bytes take one vector test; 8..15 keep the overlapping
-  ## SWAR pair (a 16-byte load would read past the string), < 8 scalar.
+  ## True iff `value` (len <= 16) needs no JSON escaping. Lengths >= 8
+  ## use the conservative SWAR/vector predicate, where high-bit bytes
+  ## count as unsafe and the slow path re-scans them exactly; lengths
+  ## < 8 use the exact `NeedsEscape` table, so a high-bit byte alone
+  ## does not divert them. Exactly 16 bytes take one vector test;
+  ## 8..15 keep the overlapping SWAR pair (a 16-byte load would read
+  ## past the string).
   let vlen = value.len
   when fastjsonScanUseSimd:
     if vlen == 16:

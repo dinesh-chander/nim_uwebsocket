@@ -10427,6 +10427,28 @@ func normalizeWsWriteCoalesceMaxFrames*(frames: int, fallback: int): int =
   else:
     fallback
 
+when defined(nimUwebsocketsTest):
+  ## Test-only capture for keepalive pings: when enabled, pings are
+  ## recorded (and the optional hook runs) instead of touching a socket.
+  var testWsKeepalivePingCapture*: bool = false
+  var testWsKeepalivePinged*: seq[WebSocket] = @[]
+  var testWsKeepalivePingHook*: proc(ws: WebSocket) {.closure.} = nil
+
+  ## Reset keepalive ping capture state for tests.
+  proc resetWsKeepalivePingCaptureForTest*() =
+    testWsKeepalivePingCapture = false
+    testWsKeepalivePinged.setLen(0)
+    testWsKeepalivePingHook = nil
+
+proc wsKeepalivePing(ws: WebSocket) {.inline.} =
+  when defined(nimUwebsocketsTest):
+    if testWsKeepalivePingCapture:
+      testWsKeepalivePinged.add(ws)
+      if testWsKeepalivePingHook != nil:
+        testWsKeepalivePingHook(ws)
+      return
+  ws.ping()
+
 proc runWsKeepalive(server: HttpServer) {.inline.} =
   if server == nil or server.websockets.len == 0:
     if server != nil:
@@ -10455,7 +10477,7 @@ proc runWsKeepalive(server: HttpServer) {.inline.} =
     # logic (see below) is what keeps iteration correct when entries are removed
     # mid-sweep, independently of the set lookup.
     if ws != nil and ws.isOpen and ws.socket != nil:
-      ws.ping()
+      wsKeepalivePing(ws)
 
     # removeTrackedWebSocket uses swap-delete. If ping/close handling removed
     # the current socket, keep the cursor at this index so the swapped-in socket
@@ -14131,10 +14153,38 @@ proc setWsWriteCoalesceLimits*(server: HttpServer, maxBytes: int, maxFrames: int
   server.options.wsWriteCoalesceMaxBytes = max(0, maxBytes)
   server.options.wsWriteCoalesceMaxFrames = max(0, maxFrames)
 
+# Forward declarations: the keepalive timer helpers are defined
+# below, after this setter, but a post-listen call must re-arm the
+# already-created timer instead of only changing the option.
+proc onWsKeepaliveFire(timer: UsTimerPtr) {.cdecl, used.}
+proc bindTimerServer(timer: UsTimerPtr, server: HttpServer) {.inline, used.}
+
 ## Configure how many timer ticks one full websocket keepalive sweep is spread over
-proc setWsKeepaliveStagger*(server: HttpServer, staggerTicks: int) =
+proc setWsKeepaliveStagger*(server: HttpServer, staggerTicks: int) {.gcsafe.} =
   ## Spread keepalive pings over this many timer ticks; zero restores one ping burst per tick.
+  ## Safe after ``listen``: an existing keepalive timer is re-armed at the new
+  ## period (or closed when the period becomes zero), and a timer is created
+  ## when the server already has a loop but no keepalive timer yet.
+  if server == nil:
+    return
   server.options.wsKeepaliveStaggerTicks = max(0, staggerTicks)
+  let wsTickMs = wsKeepaliveTickIntervalMs(server.options.wsKeepaliveInterval,
+    server.options.wsKeepaliveStaggerTicks)
+  if server.wsKeepaliveTimer != nil:
+    if wsTickMs > 0:
+      us_timer_set(server.wsKeepaliveTimer, onWsKeepaliveFire, wsTickMs.cint, wsTickMs.cint)
+    else:
+      us_timer_close(server.wsKeepaliveTimer)
+      server.wsKeepaliveTimer = nil
+  elif server.loop != nil and wsTickMs > 0:
+    server.wsKeepaliveTimer = us_create_timer(server.loop, 0, sizeof(pointer).cuint)
+    if server.wsKeepaliveTimer != nil:
+      # Timer ext is C-owned raw storage; writing it from a gcsafe
+      # setter is safe here (no GC-managed state is stored).
+      {.cast(gcsafe).}: bindTimerServer(server.wsKeepaliveTimer, server)
+      us_timer_set(server.wsKeepaliveTimer, onWsKeepaliveFire, wsTickMs.cint, wsTickMs.cint)
+    else:
+      server.wsKeepaliveTimer = nil
 
 ## Configure the websocket coalesce frame limit, accepting only 8, 16, or 32
 proc setWsWriteCoalesceMaxFrames*(server: HttpServer, maxFrames: int) =

@@ -59,10 +59,10 @@ proc parseOpcode(value: int): Option[WebSocketOpcode] {.inline.} =
   of ord(wsPong): some(wsPong)
   else: none(WebSocketOpcode)
 
-# Optional SIMD helpers (nimsimd) for the codec below: case-folded
-# token compares and the ASCII pre-scan in `isValidClosePayload`.
-# Gates key off the target CPU, not hostCPU; i386 is excluded
-# because SSE2 is not part of its baseline ISA.
+## Optional SIMD helpers (nimsimd) for the codec below: case-folded
+## token compares and the ASCII pre-scan in `isValidClosePayload`.
+## Gates key off the target CPU, not hostCPU; i386 is excluded
+## because SSE2 is not part of its baseline ISA.
 const wsCodecUseSse2* =
   defined(amd64) and
   (defined(gcc) or defined(clang)) and
