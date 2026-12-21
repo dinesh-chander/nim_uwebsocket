@@ -15,6 +15,7 @@ import std/[asyncdispatch, atomics]
 import common
 
 type
+  ## Mutable state for the ``ConcurrencyGuardState`` middleware.
   ConcurrencyGuardState* = ref object
     maxInflight*: int
     inflight: Atomic[int64]

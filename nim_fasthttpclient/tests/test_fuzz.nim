@@ -22,6 +22,16 @@ template check(cond: bool, msg: string) =
     failed += 1
     echo "FAIL: ", msg
 
+# Crash-only fuzzers: reaching the end of the loop without a Defect is the
+# invariant. `checkCrashOnly` records one completion per fuzzer so the final
+# tally proves every fuzzer actually ran (no silent early return).
+var fuzzCompletions = 0
+
+template checkCrashOnly(msg: string) =
+  inc fuzzCompletions
+  passed += 1
+  discard msg
+
 proc randomBytes(rng: var Rand, length: int): string =
   result = newString(length)
   for i in 0 ..< length:
@@ -48,7 +58,7 @@ proc fuzzHttp1RandomBytes() =
       discard parser.feedData(data, consumed)
     except CatchableError:
       discard
-    check(true, "http1 random bytes iter " & $i)
+    check(consumed >= 0 and consumed <= data.len, "http1 random bytes: consumed in bounds iter " & $i)
   echo "Fuzz HTTP/1.1 random bytes: OK"
 
 proc fuzzHttp1MalformedStatusLine() =
@@ -83,7 +93,7 @@ proc fuzzHttp1MalformedStatusLine() =
       discard parser.feedData(line, consumed)
     except CatchableError:
       discard
-  check(true, "http1 malformed status lines")
+  checkCrashOnly("http1 malformed status lines")
   echo "Fuzz HTTP/1.1 malformed status lines: OK"
 
 proc fuzzHttp1MalformedChunked() =
@@ -114,7 +124,7 @@ proc fuzzHttp1MalformedChunked() =
       discard parser.feedData(resp, consumed)
     except CatchableError:
       discard
-  check(true, "http1 malformed chunked")
+  checkCrashOnly("http1 malformed chunked")
   echo "Fuzz HTTP/1.1 malformed chunked: OK"
 
 proc fuzzHttp1HeaderFuzzing() =
@@ -157,7 +167,7 @@ proc fuzzHttp1HeaderFuzzing() =
     discard parser.feedData(nullHeader, consumed)
   except CatchableError:
     discard
-  check(true, "http1 header fuzzing")
+  checkCrashOnly("http1 header fuzzing")
   echo "Fuzz HTTP/1.1 header fuzzing: OK"
 
 proc fuzzHttp1ContentLengthOverflow() =
@@ -175,7 +185,7 @@ proc fuzzHttp1ContentLengthOverflow() =
       discard parser.feedData(s, consumed)
     except CatchableError:
       discard
-  check(true, "http1 content-length overflow")
+  checkCrashOnly("http1 content-length overflow")
   echo "Fuzz HTTP/1.1 content-length overflow: OK"
 
 proc fuzzHttp1PartialResponses() =
@@ -190,7 +200,7 @@ proc fuzzHttp1PartialResponses() =
       discard parser.feedData(partial, consumed)
     except CatchableError:
       discard
-  check(true, "http1 partial responses")
+  checkCrashOnly("http1 partial responses")
   echo "Fuzz HTTP/1.1 partial responses: OK"
 
 proc fuzzH2RandomFrameBytes() =
@@ -204,7 +214,7 @@ proc fuzzH2RandomFrameBytes() =
       discard frame
     except CatchableError:
       discard
-  check(true, "h2 random frame bytes")
+  checkCrashOnly("h2 random frame bytes")
   echo "Fuzz HTTP/2 random frame bytes: OK"
 
 proc fuzzH2MalformedSettings() =
@@ -231,7 +241,7 @@ proc fuzzH2MalformedSettings() =
       discard
     except CatchableError:
       discard
-  check(true, "h2 malformed settings")
+  checkCrashOnly("h2 malformed settings")
   echo "Fuzz HTTP/2 malformed SETTINGS: OK"
 
 proc fuzzH2MalformedHeaders() =
@@ -260,7 +270,7 @@ proc fuzzH2MalformedHeaders() =
       discard conn.feedData(frameData, responseBuf)
     except CatchableError:
       discard
-  check(true, "h2 malformed headers")
+  checkCrashOnly("h2 malformed headers")
   echo "Fuzz HTTP/2 malformed HEADERS with HPACK: OK"
 
 proc fuzzH2InvalidStreamIds() =
@@ -280,7 +290,7 @@ proc fuzzH2InvalidStreamIds() =
       discard conn.feedData(frameData, responseBuf)
     except CatchableError:
       discard
-  check(true, "h2 invalid stream IDs")
+  checkCrashOnly("h2 invalid stream IDs")
   echo "Fuzz HTTP/2 invalid stream IDs: OK"
 
 proc fuzzH2WindowUpdate() =
@@ -329,7 +339,7 @@ proc fuzzH2WindowUpdate() =
       discard conn.feedData(frameData, responseBuf)
     except CatchableError:
       discard
-  check(true, "h2 window update fuzzing")
+  checkCrashOnly("h2 window update fuzzing")
   echo "Fuzz HTTP/2 WINDOW_UPDATE: OK"
 
 proc fuzzH2Goaway() =
@@ -350,7 +360,7 @@ proc fuzzH2Goaway() =
       discard conn.feedData(frameData, responseBuf)
     except CatchableError:
       discard
-  check(true, "h2 goaway fuzzing")
+  checkCrashOnly("h2 goaway fuzzing")
   echo "Fuzz HTTP/2 GOAWAY: OK"
 
 proc fuzzH2ContinuationWithoutHeaders() =
@@ -377,7 +387,7 @@ proc fuzzH2ContinuationWithoutHeaders() =
       discard conn.feedData(frameData, responseBuf)
     except CatchableError:
       discard
-  check(true, "h2 continuation without headers")
+  checkCrashOnly("h2 continuation without headers")
   echo "Fuzz HTTP/2 CONTINUATION without HEADERS: OK"
 
 proc fuzzH2OversizedFrames() =
@@ -403,7 +413,7 @@ proc fuzzH2OversizedFrames() =
       discard conn.feedData(frameData, responseBuf)
     except CatchableError:
       discard
-  check(true, "h2 oversized frames")
+  checkCrashOnly("h2 oversized frames")
   echo "Fuzz HTTP/2 oversized frames: OK"
 
 proc parseUrlForTest(urlStr: string): tuple[scheme: string, host: string, port: uint16, path: string, valid: bool] =
@@ -518,7 +528,7 @@ proc fuzzUrlParsing() =
   for url in validUrls:
     let parsed = parseUrlForTest(url)
     check(parsed.valid, "valid url: " & url)
-  check(true, "url parsing fuzzing")
+  checkCrashOnly("url parsing fuzzing")
   echo "Fuzz URL parsing: OK"
 
 proc fuzzWebSocketRandomBytes() =
@@ -532,7 +542,7 @@ proc fuzzWebSocketRandomBytes() =
       discard frame
     except CatchableError:
       discard
-  check(true, "ws random bytes")
+  checkCrashOnly("ws random bytes")
   echo "Fuzz WebSocket random bytes: OK"
 
 proc fuzzWebSocketMalformedFrames() =
@@ -566,7 +576,7 @@ proc fuzzWebSocketMalformedFrames() =
       discard decoded
     except CatchableError:
       discard
-  check(true, "ws malformed frames")
+  checkCrashOnly("ws malformed frames")
   echo "Fuzz WebSocket malformed frames: OK"
 
 proc fuzzWebSocketAllOpcodes() =
@@ -585,7 +595,7 @@ proc fuzzWebSocketAllOpcodes() =
         discard decoded
       except CatchableError:
         discard
-  check(true, "ws all opcodes")
+  checkCrashOnly("ws all opcodes")
   echo "Fuzz WebSocket all opcodes: OK"
 
 proc fuzzWebSocketHugePayload() =
@@ -605,7 +615,10 @@ proc fuzzWebSocketHugePayload() =
     let decoded = decodeWsFrame(hugeFrame, pos)
     check(decoded.isNone, "ws huge payload rejected")
   except CatchableError:
-    check(true, "ws huge payload caught")
+    discard
+  # Completion is unconditional: decodeWsFrame rejects oversized frames by
+  # returning none, not by raising, so an except-only tally never fires.
+  checkCrashOnly("ws huge payload")
   echo "Fuzz WebSocket huge payload: OK"
 
 proc fuzzSseRandomBytes() =
@@ -619,7 +632,7 @@ proc fuzzSseRandomBytes() =
       discard events
     except CatchableError:
       discard
-  check(true, "sse random bytes")
+  checkCrashOnly("sse random bytes")
   echo "Fuzz SSE random bytes: OK"
 
 proc fuzzSseLongLines() =
@@ -630,7 +643,7 @@ proc fuzzSseLongLines() =
     discard events
   except CatchableError:
     discard
-  check(true, "sse long lines")
+  checkCrashOnly("sse long lines")
   echo "Fuzz SSE extremely long lines: OK"
 
 proc fuzzSseBinaryAndNull() =
@@ -651,7 +664,7 @@ proc fuzzSseBinaryAndNull() =
       discard events
     except CatchableError:
       discard
-  check(true, "sse binary and null")
+  checkCrashOnly("sse binary and null")
   echo "Fuzz SSE binary data and NUL bytes: OK"
 
 proc fuzzSseMultipleFeeds() =
@@ -667,7 +680,7 @@ proc fuzzSseMultipleFeeds() =
         discard events
       except CatchableError:
         discard
-  check(true, "sse multiple feeds")
+  checkCrashOnly("sse multiple feeds")
   echo "Fuzz SSE multiple feed sequences: OK"
 
 proc fuzzHpackRandomBytes() =
@@ -681,7 +694,7 @@ proc fuzzHpackRandomBytes() =
       discard decoded
     except CatchableError:
       discard
-  check(true, "hpack random bytes")
+  checkCrashOnly("hpack random bytes")
   echo "Fuzz HPACK random bytes: OK"
 
 proc fuzzHpackCraftedHuffman() =
@@ -698,7 +711,7 @@ proc fuzzHpackCraftedHuffman() =
       discard decoded
     except CatchableError:
       discard
-  check(true, "hpack crafted huffman")
+  checkCrashOnly("hpack crafted huffman")
   echo "Fuzz HPACK crafted Huffman data: OK"
 
 proc fuzzHpackDynamicTableBomb() =
@@ -714,7 +727,7 @@ proc fuzzHpackDynamicTableBomb() =
       discard decoded
     except CatchableError:
       discard
-  check(true, "hpack dynamic table bomb")
+  checkCrashOnly("hpack dynamic table bomb")
   echo "Fuzz HPACK dynamic table bomb: OK"
 
 proc fuzzHpackOversizedStrings() =
@@ -740,7 +753,7 @@ proc fuzzHpackOversizedStrings() =
       discard decoded
     except CatchableError:
       discard
-  check(true, "hpack oversized strings")
+  checkCrashOnly("hpack oversized strings")
   echo "Fuzz HPACK oversized strings: OK"
 
 proc fuzzConnectionPool() =
@@ -782,7 +795,7 @@ proc fuzzConnectionPool() =
     for conn in allocated:
       pool.removeConnection(conn)
       dealloc(conn)
-  check(true, "connection pool fuzzing")
+  checkCrashOnly("connection pool fuzzing")
   echo "Fuzz connection pool: OK"
 
 proc fuzzConnectionPoolBoundary() =
@@ -805,7 +818,7 @@ proc fuzzConnectionPoolBoundary() =
   pool.removeConnection(conn)
   check(pool.totalConnections == 0, "double remove safe")
   dealloc(conn)
-  check(true, "connection pool boundary")
+  checkCrashOnly("connection pool boundary")
   echo "Fuzz connection pool boundary: OK"
 
 proc fuzzH2ClientConnectionProcessFrame() =
@@ -824,7 +837,7 @@ proc fuzzH2ClientConnectionProcessFrame() =
         discard
       if conn.state == h2csGoaway:
         break
-  check(true, "h2 multi-frame sequences")
+  checkCrashOnly("h2 multi-frame sequences")
   echo "Fuzz HTTP/2 multi-frame sequences: OK"
 
 proc fuzzH2RstStream() =
@@ -853,7 +866,7 @@ proc fuzzH2RstStream() =
       discard conn.feedData(frameData, responseBuf)
     except CatchableError:
       discard
-  check(true, "h2 rst_stream fuzzing")
+  checkCrashOnly("h2 rst_stream fuzzing")
   echo "Fuzz HTTP/2 RST_STREAM: OK"
 
 proc fuzzH2Ping() =
@@ -880,7 +893,7 @@ proc fuzzH2Ping() =
       discard conn.feedData(frameData, responseBuf)
     except CatchableError:
       discard
-  check(true, "h2 ping fuzzing")
+  checkCrashOnly("h2 ping fuzzing")
   echo "Fuzz HTTP/2 PING: OK"
 
 proc fuzzWsEncodeDecode() =
@@ -898,7 +911,7 @@ proc fuzzWsEncodeDecode() =
         check(decoded.get.payload == payload, "ws roundtrip payload iter " & $i)
     except CatchableError:
       discard
-  check(true, "ws encode/decode roundtrip")
+  checkCrashOnly("ws encode/decode roundtrip")
   echo "Fuzz WebSocket encode/decode roundtrip: OK"
 
 proc fuzzHpackRoundtrip() =
@@ -919,7 +932,7 @@ proc fuzzHpackRoundtrip() =
       check(decoded.len == headers.len, "hpack roundtrip count iter " & $i)
     except CatchableError:
       discard
-  check(true, "hpack roundtrip")
+  checkCrashOnly("hpack roundtrip")
   echo "Fuzz HPACK encode/decode roundtrip: OK"
 
 echo "=== Fuzz Tests ==="
@@ -1101,7 +1114,10 @@ proc fuzzH2DataInvalidPadding() =
     let completed = conn.feedData(frameData, responseBuf)
     check(completed.len > 0 and completed[0][1].state == ssClosed, "h2 invalid padding closes stream")
   except CatchableError:
-    check(true, "h2 invalid padding caught")
+    discard
+  # Completion is unconditional: feedData catches the stripPadding error
+  # internally and closes the stream, so an except-only tally never fires.
+  checkCrashOnly("h2 invalid padding")
   echo "Fuzz HTTP/2 DATA invalid padding: OK"
 
 proc fuzzH2RstAfterPartialResponseIsError() =
@@ -1623,7 +1639,10 @@ proc fuzzHpackDecodeAfterSizeUpdate() =
     let decoded = hpackDecode(decoder, data)
     check(decoded.len == 1, "hpack decode with size update before entry")
   except CatchableError:
-    check(true, "hpack size update after entry raised")
+    discard
+  # Completion is unconditional, as for the other single-shot fuzzers above:
+  # count the run whether decode raises or returns, exactly once.
+  checkCrashOnly("hpack decode size update ordering")
   echo "Fuzz HPACK decode size update ordering: OK"
 
 proc fuzzConnectionPoolCleanup() =
@@ -1748,7 +1767,7 @@ proc fuzzValidationRandomStrings() =
     discard isValidH2StreamId(streamId)
     let windowSize = int64(rng.rand(high(int32))) * 2 - int64(high(int32))
     discard isValidH2WindowSize(windowSize)
-  check(true, "validation random strings fuzz")
+  checkCrashOnly("validation random strings fuzz")
   echo "Fuzz validation random strings: OK"
 
 proc fuzzValidationBoundaries() =
@@ -1821,7 +1840,7 @@ proc fuzzGoawayStateHandling() =
     except CatchableError:
       discard
     check(conn2.state == h2csGoaway, "goaway-state: stays in GOAWAY after frame iter " & $i)
-  check(true, "goaway state handling")
+  checkCrashOnly("goaway state handling")
   echo "Fuzz GOAWAY state handling: OK"
 
 proc fuzzHpackIntegerOverflow() =
@@ -1850,7 +1869,7 @@ proc fuzzHpackIntegerOverflow() =
       discard hpackDecodeInt(pattern, pos, 7)
     except CatchableError:
       discard
-  check(true, "hpack integer overflow fuzzing")
+  checkCrashOnly("hpack integer overflow fuzzing")
   echo "Fuzz HPACK integer overflow: OK"
 
 proc fuzzDnsHostnameValidation() =
@@ -1891,7 +1910,7 @@ proc fuzzDnsHostnameValidation() =
   ]
   for path in pathTraversals:
     discard isValidHost(path)
-  check(true, "dns hostname validation fuzzing")
+  checkCrashOnly("dns hostname validation fuzzing")
   echo "Fuzz DNS hostname validation: OK"
 
 proc fuzzWsReservedOpcodes() =
@@ -1914,7 +1933,7 @@ proc fuzzWsReservedOpcodes() =
     var pos = 0
     let decoded = decodeWsFrame(frame, pos)
     check(decoded.isNone, "ws reserved opcode " & $opcode & " rejected")
-  check(true, "ws reserved opcode fuzzing")
+  checkCrashOnly("ws reserved opcode fuzzing")
   echo "Fuzz WebSocket reserved opcodes: OK"
 
 proc fuzzValidationHeaderInjection() =
@@ -1934,7 +1953,7 @@ proc fuzzValidationHeaderInjection() =
       for c in value:
         check(c != '\r' and c != '\n' and c != '\0',
           "validated header value contains no injection char iter " & $i)
-  check(true, "header injection validation fuzzing")
+  checkCrashOnly("header injection validation fuzzing")
   echo "Fuzz header injection validation: OK"
 
 proc fuzzH2FrameSizeEnforcement() =
@@ -1970,7 +1989,7 @@ proc fuzzH2FrameSizeEnforcement() =
         check(valid == (frameLen mod 6 == 0), "frame size: SETTINGS must be multiple of 6 iter " & $i)
     else:
       discard
-  check(true, "h2 frame size enforcement fuzzing")
+  checkCrashOnly("h2 frame size enforcement fuzzing")
   echo "Fuzz H2 frame size enforcement: OK"
 
 proc fuzzSanitizeForLog() =
@@ -1986,7 +2005,7 @@ proc fuzzSanitizeForLog() =
       let c = sanitized[j]
       check(ord(c) >= 32 and ord(c) != 127 or c == '?',
         "sanitize: only printable or replacement iter " & $i & " char " & $j)
-  check(true, "sanitize for log fuzzing")
+  checkCrashOnly("sanitize for log fuzzing")
   echo "Fuzz sanitizeForLog: OK"
 
 proc fuzzValidationPortAndStreamExtremes() =
@@ -2020,6 +2039,8 @@ fuzzValidationHeaderInjection()
 fuzzH2FrameSizeEnforcement()
 fuzzSanitizeForLog()
 fuzzValidationPortAndStreamExtremes()
+
+check(fuzzCompletions == 43, "all crash-only fuzzers completed (" & $fuzzCompletions & " of 43)")
 
 echo ""
 echo "Results: ", passed, " passed, ", failed, " failed"

@@ -5,6 +5,7 @@ import common
 import logger
 
 type
+  ## Configuration options for the error handler middleware.
   ErrorHandlerOptions* = object
     devMode*: bool
     logErrors*: bool

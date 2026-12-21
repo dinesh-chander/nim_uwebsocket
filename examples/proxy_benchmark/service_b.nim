@@ -1,4 +1,4 @@
-import std/json
+import std/[json, os, strutils]
 import ../../nim_express/src/nim_express
 
 const MediumPoolSize = 128
@@ -63,14 +63,17 @@ app.post("/api/echo") do (req: Request, res: Response):
 var delayCounter: int = 0
 
 app.get("/api/delay/:ms") do (req: Request, res: Response):
-  let msParam = req.param("ms")
   var ms = 0
-  for c in msParam:
-    if c >= '0' and c <= '9':
-      ms = ms * 10 + (ord(c) - ord('0'))
-  for i in 0 ..< ms * 1000:
-    delayCounter += 1
-  res.json(%*{"delayed": msParam, "counter": delayCounter})
+  try:
+    ms = parseInt(req.param("ms"))
+  except ValueError:
+    ms = -1
+  if ms < 0 or ms > 5000:
+    res.status(400).json(%*{"error": "ms must be an integer in 0..5000"})
+    return
+  inc delayCounter
+  sleep(ms)
+  res.json(%*{"delayed": ms, "counter": delayCounter})
 
 app.get("/api/headers") do (req: Request, res: Response):
   req.bindHeaders()

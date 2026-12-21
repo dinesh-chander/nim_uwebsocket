@@ -4,9 +4,11 @@ import std/[asyncdispatch, monotimes, strutils]
 import common
 
 type
+  ## Configuration options for the response time middleware.
   ResponseTimeOptions* = object
     headerName*: string
 
+## Default response header name carrying the elapsed time.
 const defaultResponseTimeHeaderName* = "X-Response-Time"
 
 ## Returns the default response time middleware options using the `X-Response-Time` header.

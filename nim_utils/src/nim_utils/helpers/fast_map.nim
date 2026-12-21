@@ -825,13 +825,25 @@ proc findFastMapStringIdxByKeyOnly(storage: FastMapStringNimStorage, kPtr: point
     inc i
   -1
 
+proc findFastMapStringIdxWithFallback(storage: FastMapStringNimStorage, key: string,
+                                      hash: uint64, homeBucket: var int): int {.inline.} =
+  ## Hash probe, then a key-only scan when a caller-supplied hash may have
+  ## placed the entry under a non-canonical bucket (hashConsistent false).
+  result = findFastMapStringFoundIdx(storage, key, hash, homeBucket)
+  if result < 0 and storage != nil and not storage.hashConsistent and
+     key.len <= FastMapMaxInlineStringLen:
+    let kPtr = if key.len == 0: nil else: cast[pointer](unsafeAddr key[0])
+    result = findFastMapStringIdxByKeyOnly(storage, kPtr, key.len)
+
 proc lookupFastMapStringLen(storage: FastMapStringNimStorage, key: string): int =
   if storage == nil or storage.capacity == 0:
     return -1
   let kLen = key.len
   let kPtr = if kLen == 0: nil else: cast[pointer](unsafeAddr key[0])
   let hash = nimFmHash(kPtr, kLen)
-  let idx = findFastMapStringIdxByPtr(storage, kPtr, kLen, hash)
+  var idx = findFastMapStringIdxByPtr(storage, kPtr, kLen, hash)
+  if idx < 0 and not storage.hashConsistent:
+    idx = findFastMapStringIdxByKeyOnly(storage, kPtr, kLen)
   if idx < 0:
     -1
   else:
@@ -893,7 +905,9 @@ proc lookupFastMapStringView(storage: FastMapStringNimStorage, key: string, valu
   let kLen = key.len
   let kPtr = if kLen == 0: nil else: cast[pointer](unsafeAddr key[0])
   let hash = nimFmHash(kPtr, kLen)
-  let idx = findFastMapStringIdxByPtr(storage, kPtr, kLen, hash)
+  var idx = findFastMapStringIdxByPtr(storage, kPtr, kLen, hash)
+  if idx < 0 and not storage.hashConsistent:
+    idx = findFastMapStringIdxByKeyOnly(storage, kPtr, kLen)
   if idx < 0:
     return false
   let entry = swEntryAt(storage, idx)
@@ -922,7 +936,8 @@ proc insertFastMapStringRaw(
   replace = true
 ): int =
   ## Swiss table insert. Returns slot index or -1.
-  if storage == nil or storage.capacity == 0:
+  if storage == nil or storage.capacity == 0 or
+     key.len > FastMapMaxInlineStringLen or value.len > FastMapMaxInlineStringLen:
     return -1
 
   # Check for existing key first (unless caller guarantees uniqueness)
@@ -1025,7 +1040,8 @@ proc lenFastMapString(storage: FastMapStringNimStorage): int {.inline.} =
   if storage == nil: 0 else: storage.count
 
 proc putFastMapString(storage: FastMapStringNimStorage, key, value: string): bool {.inline.} =
-  if storage == nil:
+  if storage == nil or key.len > FastMapMaxInlineStringLen or
+     value.len > FastMapMaxInlineStringLen:
     return false
 
   ensureFastMapStringCapacity(storage, storage.count + 1)
@@ -1034,7 +1050,8 @@ proc putFastMapString(storage: FastMapStringNimStorage, key, value: string): boo
   result = idx >= 0
 
 proc putFastMapStringHashed(storage: FastMapStringNimStorage, key, value: string, hash: uint64): bool {.inline.} =
-  if storage == nil:
+  if storage == nil or key.len > FastMapMaxInlineStringLen or
+     value.len > FastMapMaxInlineStringLen:
     return false
 
   storage.hashConsistent = false
@@ -1044,7 +1061,7 @@ proc putFastMapStringHashed(storage: FastMapStringNimStorage, key, value: string
 
 proc tryGetFastMapString(storage: FastMapStringNimStorage, key: string, value: var string): bool {.inline.} =
   var homeBucket: int
-  let idx = findFastMapStringFoundIdx(storage, key, hashFastMapString(key), homeBucket)
+  let idx = findFastMapStringIdxWithFallback(storage, key, hashFastMapString(key), homeBucket)
   if idx < 0:
     return false
   let entry = swEntryAt(storage, idx)
@@ -1053,7 +1070,7 @@ proc tryGetFastMapString(storage: FastMapStringNimStorage, key: string, value: v
 
 proc getFastMapStringView(storage: FastMapStringNimStorage, key: string, value: var FastStringView): bool {.inline.} =
   var homeBucket: int
-  let idx = findFastMapStringFoundIdx(storage, key, hashFastMapString(key), homeBucket)
+  let idx = findFastMapStringIdxWithFallback(storage, key, hashFastMapString(key), homeBucket)
   if idx < 0:
     return false
   let entry = swEntryAt(storage, idx)
@@ -1062,7 +1079,7 @@ proc getFastMapStringView(storage: FastMapStringNimStorage, key: string, value: 
 
 proc containsFastMapString(storage: FastMapStringNimStorage, key: string): bool {.inline.} =
   var homeBucket: int
-  findFastMapStringFoundIdx(storage, key, hashFastMapString(key), homeBucket) >= 0
+  findFastMapStringIdxWithFallback(storage, key, hashFastMapString(key), homeBucket) >= 0
 
 proc tryGetFastMapStringView(storage: FastMapStringNimStorage, key: string, value: var FastStringView): bool {.inline.} =
   getFastMapStringView(storage, key, value)
@@ -1073,7 +1090,7 @@ proc delFastMapString(storage: FastMapStringNimStorage, key: string): bool =
 
   var homeBucket: int
   let hash = hashFastMapString(key)
-  let idx = findFastMapStringFoundIdx(storage, key, hash, homeBucket)
+  let idx = findFastMapStringIdxWithFallback(storage, key, hash, homeBucket)
   if idx < 0:
     return false
 
@@ -1127,7 +1144,8 @@ proc insertFastMapStringI64Raw(
   replace = true
 ): int =
   ## Swiss table insert for int64 values. Returns slot index or -1.
-  if storage == nil or storage.capacity == 0:
+  if storage == nil or storage.capacity == 0 or
+     key.len > FastMapMaxInlineStringLen:
     return -1
 
   if not unique:
@@ -1164,7 +1182,7 @@ proc insertFastMapStringI64Raw(
 
 ## Insert or update an int64 value in Swiss string storage.
 proc putFastMapStringI64Hashed(storage: FastMapStringNimStorage, key: string, value: int64, hash: uint64): bool {.inline.} =
-  if storage == nil:
+  if storage == nil or key.len > FastMapMaxInlineStringLen:
     return false
   # No caller-hash write API exists for int64 maps, so stored hashes always
   # match hashFastMapString; keep the duplicate-detection fast path enabled.
@@ -1179,7 +1197,7 @@ proc putFastMapStringI64(storage: FastMapStringNimStorage, key: string, value: i
 ## Lookup an int64 value; returns false if the key is missing.
 proc tryGetFastMapStringI64(storage: FastMapStringNimStorage, key: string, value: var int64): bool {.inline.} =
   var homeBucket: int
-  let idx = findFastMapStringFoundIdx(storage, key, hashFastMapString(key), homeBucket)
+  let idx = findFastMapStringIdxWithFallback(storage, key, hashFastMapString(key), homeBucket)
   if idx < 0:
     return false
   let entry = swEntryAt(storage, idx)
@@ -1189,7 +1207,7 @@ proc tryGetFastMapStringI64(storage: FastMapStringNimStorage, key: string, value
 ## Return a zero-copy pointer to a stored int64, or nil if missing.
 proc getFastMapStringI64Ptr(storage: FastMapStringNimStorage, key: string): ptr int64 {.inline.} =
   var homeBucket: int
-  let idx = findFastMapStringFoundIdx(storage, key, hashFastMapString(key), homeBucket)
+  let idx = findFastMapStringIdxWithFallback(storage, key, hashFastMapString(key), homeBucket)
   if idx < 0:
     return nil
   cast[ptr int64](swEntryValPtr(swEntryAt(storage, idx)))
@@ -1200,7 +1218,7 @@ proc getFastMapStringI64PtrHashed(storage: FastMapStringNimStorage, key: string,
   if storage == nil or storage.capacity == 0:
     return nil
   var homeBucket: int
-  let idx = findFastMapStringFoundIdx(storage, key, hash, homeBucket)
+  let idx = findFastMapStringIdxWithFallback(storage, key, hash, homeBucket)
   if idx < 0:
     return nil
   cast[ptr int64](swEntryValPtr(swEntryAt(storage, idx)))
@@ -1691,7 +1709,7 @@ proc put*[V](map: FastMap[V], key: string, value: V): bool {.inline.} =
 
 ## Insert or update an entry from cstring key and value without allocation.
 proc putC*(map: FastMap[string], key, value: cstring): bool {.inline.} =
-  if value == nil:
+  if key == nil or value == nil:
     return false
   case map.storage.kind
   of fmskStringNim:
@@ -1720,6 +1738,8 @@ proc putView*(map: FastMap[string], key, value: FastStringView): bool {.inline.}
 
 ## Insert or update an int64 entry from a cstring key without allocation.
 proc putC*(map: FastMap[int64], key: cstring, value: int64): bool {.inline.} =
+  if key == nil:
+    return false
   case map.storage.kind
   of fmskInt64Nim, fmskInt64Arena:
     putFastMapStringI64(map.storage.nimString, key.toOwnedString, value)
@@ -1940,6 +1960,8 @@ proc contains*[V](map: FastMap[V], key: string): bool {.inline.} =
 
 ## Check whether the map contains a cstring key.
 proc containsC*(map: FastMap[string], key: cstring): bool {.inline.} =
+  if key == nil:
+    return false
   case map.storage.kind
   of fmskStringNim:
     containsFastMapString(map.storage.nimString, key.toOwnedString)
@@ -1948,6 +1970,8 @@ proc containsC*(map: FastMap[string], key: cstring): bool {.inline.} =
 
 ## Check whether the map contains a cstring key.
 proc containsC*(map: FastMap[int64], key: cstring): bool {.inline.} =
+  if key == nil:
+    return false
   case map.storage.kind
   of fmskInt64Nim, fmskInt64Arena:
     containsFastMapStringI64(map.storage.nimString, key.toOwnedString)
@@ -1994,6 +2018,8 @@ proc del*[V](map: FastMap[V], key: string): bool {.inline.} =
 
 ## Remove a cstring key from the map; returns false if the key was absent.
 proc delC*(map: FastMap[string], key: cstring): bool {.inline.} =
+  if key == nil:
+    return false
   case map.storage.kind
   of fmskStringNim:
     delFastMapString(map.storage.nimString, key.toOwnedString)
@@ -2002,6 +2028,8 @@ proc delC*(map: FastMap[string], key: cstring): bool {.inline.} =
 
 ## Remove a cstring key from the map; returns false if the key was absent.
 proc delC*(map: FastMap[int64], key: cstring): bool {.inline.} =
+  if key == nil:
+    return false
   case map.storage.kind
   of fmskInt64Nim, fmskInt64Arena:
     delFastMapString(map.storage.nimString, key.toOwnedString)
@@ -2063,6 +2091,14 @@ proc hasKeyOrPut*[V](map: FastMap[V], key: string, value: V): bool {.inline.} =
     return true
   discard map.put(key, value)
   false
+
+## Assign a string entry, raising `ValueError` if the key or value exceeds the 65535 byte storage cap.
+proc `[]=`*(map: FastMap[string], key: string, value: string) {.inline.} =
+  if key.len > FastMapMaxInlineStringLen:
+    raise newException(ValueError, "FastMap key exceeds maximum length of 65535")
+  if value.len > FastMapMaxInlineStringLen:
+    raise newException(ValueError, "FastMap value exceeds maximum length of 65535")
+  discard map.put(key, value)
 
 proc `[]=`*[V](map: FastMap[V], key: string, value: V) {.inline.} =
   discard map.put(key, value)
@@ -2237,7 +2273,8 @@ iterator mvalues*(map: FastMap[int64]): var int64 =
       while nextFastMapStringOccupiedIdx(map.storage.nimString, i):
         let entry = swEntryAt(map.storage.nimString, i)
         yield cast[ptr int64](swEntryValPtr(entry))[]
-        assert map.len == expectedLen, "the length of the table changed while iterating over it"
+        if map.len != expectedLen:
+          raise newException(ValueError, "the length of the table changed while iterating over it")
         inc i
   else:
     discard
@@ -2256,7 +2293,8 @@ iterator mpairs*(map: FastMap[int64]): (string, var int64) =
       while nextFastMapStringOccupiedIdx(map.storage.nimString, i):
         let entry = swEntryAt(map.storage.nimString, i)
         yield (rawStrToString(entry.keyPtr, int32(entry.keyLen)), cast[ptr int64](swEntryValPtr(entry))[])
-        assert map.len == expectedLen, "the length of the table changed while iterating over it"
+        if map.len != expectedLen:
+          raise newException(ValueError, "the length of the table changed while iterating over it")
         inc i
   else:
     discard

@@ -4,6 +4,7 @@ import std/[asyncdispatch, strutils, syncio, sysrand]
 import common
 
 type
+  ## Configuration options for the helmet middleware.
   HelmetOptions* = object
     xContentTypeOptions*: bool
     xFrameOptions*: bool

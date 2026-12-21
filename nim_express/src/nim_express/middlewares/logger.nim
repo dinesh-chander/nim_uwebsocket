@@ -4,13 +4,17 @@ import std/[asyncdispatch, times, strutils]
 import common
 
 type
+  ## ``MiddlewareLogLevel`` type used by the middleware.
   MiddlewareLogLevel* = types.LogLevel
   # `types.LogFormat` is shadowed by a re-exported async_logger.LogFormat in the
   # shared types module; derive the express LogFormat (lfDev/lfCommon/...) from a
   # value of the intended enum so the format overload is usable.
+  ## ``MiddlewareLogFormat`` type used by the middleware.
   MiddlewareLogFormat* = type(lfDev)
+  ## Closure type ``LoggerSink``.
   LoggerSink* = proc(line: string)
 
+## Default sink receiving formatted log lines.
 var loggerSink*: LoggerSink = proc(line: string) = echo line
 
 ## Per-thread, per-second cache of the formatted common/combined log timestamp;

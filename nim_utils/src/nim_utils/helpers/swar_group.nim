@@ -1,17 +1,24 @@
 ## Pure-Nim SWAR group matching for the Swiss-table style control arrays
 ## used by `fast_map` and `fast_set`.
-## A 16-slot group is matched with one 16-byte compare on x86/x86_64
-## (SSE2, via a one-line `{.emit.}` builtin) and with two 64-bit SWAR loads
-## elsewhere; results are byte masks where bit i is set when slot i matches.
+## A 16-slot group is matched with one 16-byte compare on amd64 (SSE2) or
+## arm64 (NEON) via nimsimd, and with two 64-bit SWAR loads elsewhere;
+## results are byte masks where bit i is set when slot i matches. SSE2 is
+## only selected for amd64, where it is part of the baseline ISA: 32-bit
+## x86 CPUs are not guaranteed SSE2, so i386 always uses the portable path.
 
 import std/bitops
 
 const
-  swarUseSimd* = (defined(i386) or defined(amd64)) and not defined(js) and
+  swarUseSse2* = defined(amd64) and not defined(js) and
     not defined(nimSwarPortable) and
     (defined(gcc) or defined(clang)) and not defined(vcc)
     ## True when the SSE2 group-match path is compiled in; define
     ## `nimSwarPortable` to force the portable uint64 SWAR path.
+  swarUseNeon* = (defined(arm64) or defined(aarch64)) and not defined(js) and
+    not defined(nimSwarPortable) and (defined(gcc) or defined(clang))
+    ## True when the NEON group-match path is compiled in.
+  swarUseSimd* = swarUseSse2 or swarUseNeon
+    ## True when any SIMD group-match path (SSE2 or NEON) is compiled in.
   swarHiBit = 0x8080808080808080'u64   ## High bit set in every byte lane.
   swarLoOne = 0x0101010101010101'u64   ## One set in every byte lane.
   swarLo32 = 0xFFFF_FFFF'u64           ## Low 32 bits set.
@@ -21,11 +28,10 @@ const
   # bit, so no carries disturb the read window).
   swarGatherLo = 0x81020400'u64
 
-when swarUseSimd:
+when swarUseSse2:
   # SSE2 group matching via nimsimd `_mm_*` intrinsics (cross-compiler: works
-  # under both gcc and clang/LLVM, unlike the previous GCC-only
-  # `__builtin_ia32_*` emits). One unaligned 16-byte load + per-byte compare +
-  # movemask yields the 16-bit slot mask directly.
+  # under both gcc and clang/LLVM). One unaligned 16-byte load + per-byte
+  # compare + movemask yields the 16-bit slot mask directly.
   import nimsimd/sse2
 
   proc cSwarMatch16(p: pointer; h2: cuint): cuint {.inline.} =
@@ -62,6 +68,33 @@ proc swarPackHiBits(x: uint64): uint32 {.inline.} =
   let hi = ((((s shr 32) and swarLo32) * swarGatherLo) shr 31) and 0xF'u64
   result = (lo or (hi shl 4)).uint32
 
+when swarUseNeon:
+  import nimsimd/neon
+  {.push header: "arm_neon.h".}
+
+  template neonU64x2(v: uint8x16): uint64x2 =
+    ## Reinterpret a 16-byte NEON vector as two uint64 lanes (nimsimd lacks
+    ## `vreinterpretq_u64_u8`).
+    var r: uint64x2
+    {.emit: [r, " = vreinterpretq_u64_u8(", v, ");"].}
+    r
+  {.pop.}
+
+  proc neonLaneMask(v: uint8x16): uint32 {.inline.} =
+    ## Pack the per-byte high bits of a NEON comparison result into a mask.
+    let words = neonU64x2(v)
+    swarPackHiBits(vgetq_lane_u64(words, 0)) or
+      (swarPackHiBits(vgetq_lane_u64(words, 1)) shl 8)
+
+  proc cSwarMatch16Neon(p: pointer; h2: uint8): uint32 {.inline.} =
+    neonLaneMask(vceqq_u8(vld1q_u8(p), vdupq_n_u8(h2)))
+
+  proc cSwarMatchEmpty16Neon(p: pointer): uint32 {.inline.} =
+    neonLaneMask(vceqq_u8(vld1q_u8(p), vdupq_n_u8(0xFF'u8)))
+
+  proc cSwarMatchEmptyOrDel16Neon(p: pointer): uint32 {.inline.} =
+    neonLaneMask(vld1q_u8(p))
+
 ## Build the 16-bit byte mask of slots in the group at `ctrl` whose control
 ## byte equals `h2`. `ctrl` must point at 16 readable bytes; group starts are
 ## not 8-byte aligned, so loads are unaligned by construction.
@@ -93,8 +126,10 @@ proc swarMatchEmptyOrDel16Portable*(ctrl: pointer): uint32 {.inline.} =
 
 ## Byte mask of slots in the group at `ctrl` whose control byte equals `h2`.
 proc swarMatch16*(ctrl: pointer, h2: uint8): uint32 {.inline.} =
-  when swarUseSimd:
+  when swarUseSse2:
     cSwarMatch16(ctrl, h2.uint32).uint32
+  elif swarUseNeon:
+    cSwarMatch16Neon(ctrl, h2)
   else:
     swarMatch16Portable(ctrl, h2)
 
@@ -102,16 +137,20 @@ proc swarMatch16*(ctrl: pointer, h2: uint8): uint32 {.inline.} =
 ## Occupied control bytes always have the high bit clear, so they can never
 ## match 0xFF or a tombstone (0x80).
 proc swarMatchEmpty16*(ctrl: pointer): uint32 {.inline.} =
-  when swarUseSimd:
+  when swarUseSse2:
     cSwarMatchEmpty16(ctrl).uint32
+  elif swarUseNeon:
+    cSwarMatchEmpty16Neon(ctrl)
   else:
     swarMatchEmpty16Portable(ctrl)
 
 ## Byte mask of free slots (empty or deleted) in the group at `ctrl`; the
 ## high bit of each control byte marks both states.
 proc swarMatchEmptyOrDel16*(ctrl: pointer): uint32 {.inline.} =
-  when swarUseSimd:
+  when swarUseSse2:
     cSwarMatchEmptyOrDel16(ctrl).uint32
+  elif swarUseNeon:
+    cSwarMatchEmptyOrDel16Neon(ctrl)
   else:
     swarMatchEmptyOrDel16Portable(ctrl)
 

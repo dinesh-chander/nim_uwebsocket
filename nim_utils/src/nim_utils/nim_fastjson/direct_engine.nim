@@ -7,13 +7,28 @@ import ./borrowed
 ## True when the SSE2 (nimsimd) JSON-safety scan is active for serialization.
 ## Falls back to the portable SWAR scanner under -d:nimFastjsonPortable or on
 ## non-x86/unsupported compilers. Workload-dependent win; see docs/design/simd-adoption.md.
+## The gate keys off the target CPU (`defined(amd64)`), not `hostCPU`: a
+## cross-compile from an x86 host to arm64 must not select SSE2, and i386
+## is excluded because SSE2 is not part of its baseline ISA.
 const fastjsonScanUseSse2* =
-  (hostCPU == "amd64" or hostCPU == "i386") and
+  defined(amd64) and
+  (defined(gcc) or defined(clang)) and
+  not defined(js) and not defined(nimFastjsonPortable) and not defined(vcc)
+
+## True when the NEON (nimsimd) JSON-safety scan is active on arm64.
+const fastjsonScanUseNeon* =
+  (defined(arm64) or defined(aarch64)) and
   (defined(gcc) or defined(clang)) and
   not defined(js) and not defined(nimFastjsonPortable)
 
+## True when any SIMD JSON-safety scan (SSE2 or NEON) is active.
+const fastjsonScanUseSimd* = fastjsonScanUseSse2 or fastjsonScanUseNeon
+
 when fastjsonScanUseSse2:
   import nimsimd/sse2
+
+when fastjsonScanUseNeon:
+  import nimsimd/neon
 
 type
   JsonError* = object of ValueError
@@ -183,12 +198,42 @@ proc checkedJsonInt32(value: int; msg = "JSON string too large to serialize"): i
     raise newException(JsonError, msg)
   int32(value)
 
+proc skipJsonWhitespaceSimd(s: string, i: var int) {.inline.} =
+  ## Advance `i` past JSON whitespace. Vector lanes test all four whitespace
+  ## bytes at once (only runs are >= 16 bytes; shorter runs stay scalar, and
+  ## the first-byte bail-out in `eatSpace` handles the common minified case).
+  ## The scalar tail is exact: only ' ', '\t', '\n' and '\r' are skipped,
+  ## never other bytes <= 0x20.
+  if i >= s.len or s[i] notin WhiteSpace:
+    return
+  when fastjsonScanUseSse2:
+    while i + 16 <= s.len:
+      let d = mm_loadu_si128(cast[ptr uint64](unsafeAddr s[i]))
+      let hit = mm_or_si128(mm_or_si128(mm_cmpeq_epi8(d, mm_set1_epi8(0x20.uint8)),
+                                        mm_cmpeq_epi8(d, mm_set1_epi8(0x09.uint8))),
+                            mm_or_si128(mm_cmpeq_epi8(d, mm_set1_epi8(0x0A.uint8)),
+                                        mm_cmpeq_epi8(d, mm_set1_epi8(0x0D.uint8))))
+      if mm_movemask_epi8(hit) != 0xFFFF:
+        break
+      i += 16
+  elif fastjsonScanUseNeon:
+    while i + 16 <= s.len:
+      let d = vld1q_u8(unsafeAddr s[i])
+      let hit = vorrq_u8(vorrq_u8(vceqq_u8(d, vdupq_n_u8(0x20'u8)),
+                                   vceqq_u8(d, vdupq_n_u8(0x09'u8))),
+                         vorrq_u8(vceqq_u8(d, vdupq_n_u8(0x0A'u8)),
+                                   vceqq_u8(d, vdupq_n_u8(0x0D'u8))))
+      if vminvq_u8(hit) != 0xFF'u8:
+        break
+      i += 16
+  while i < s.len and s[i] in WhiteSpace:
+    inc i
+
 template eatSpace(s: string, i: var int) =
   # Fast bail-out: if first char is not whitespace (common for minified JSON), skip immediately.
   # All JSON whitespace chars are <= 0x20, so a single comparison catches all.
   if i < s.len and s[i] <= ' ':
-    while i < s.len and s[i] in WhiteSpace:
-      inc i
+    skipJsonWhitespaceSimd(s, i)
 
 template expectChar(s: string, i: var int, c: char) =
   eatSpace(s, i)
@@ -252,6 +297,30 @@ proc scanStringEndWithHigh(value: string, start: int, sawHigh: var bool): int {.
   sawHigh = false
   if vlen == 0: return 0
   var idx = start
+  when fastjsonScanUseSse2:
+    let qv = mm_set1_epi8(0x22.uint8)
+    let sv = mm_set1_epi8(0x5c.uint8)
+    let cv = mm_set1_epi8(0x1f.uint8)
+    while idx + 16 <= vlen:
+      let d = mm_loadu_si128(cast[ptr uint64](unsafeAddr value[idx]))
+      if mm_movemask_epi8(d) != 0:
+        break
+      let u = mm_or_si128(mm_or_si128(mm_cmpeq_epi8(d, qv), mm_cmpeq_epi8(d, sv)),
+                          mm_cmpeq_epi8(mm_min_epu8(d, cv), d))
+      if mm_movemask_epi8(u) != 0:
+        break
+      idx += 16
+  elif fastjsonScanUseNeon:
+    while idx + 16 <= vlen:
+      let d = vld1q_u8(unsafeAddr value[idx])
+      if vmaxvq_u8(d) >= 0x80'u8:
+        break
+      let u = vorrq_u8(vorrq_u8(vcltq_u8(d, vdupq_n_u8(0x20'u8)),
+                                 vceqq_u8(d, vdupq_n_u8(0x22'u8))),
+                       vceqq_u8(d, vdupq_n_u8(0x5c'u8)))
+      if vmaxvq_u8(u) != 0:
+        break
+      idx += 16
   while idx + 8 <= vlen:
     var chunk: uint64
     copyMem(addr chunk, unsafeAddr value[idx], 8)
@@ -282,14 +351,26 @@ proc ensureValidJsonUtf8(value: string, offset: int) {.inline.} =
 
 proc containsHighByte(s: string, start: int = 0, finish: int = -1): bool {.inline.} =
   ## True if any byte in s[start..finish) is 0x80 or higher (non-ASCII).
-  ## `finish` defaults to the end of the string. Scans 8 bytes per iteration
-  ## with one shift-and-test, so a pure-ASCII span costs roughly one op per
-  ## 8 bytes and lets callers skip the full UTF-8 validation pass (ASCII is
-  ## valid UTF-8 by definition).
+  ## `finish` defaults to the end of the string. Vector lanes test 16 bytes
+  ## per iteration when SIMD is available; otherwise a SWAR load tests 8
+  ## bytes, so a pure-ASCII span costs roughly one op per chunk and lets
+  ## callers skip the full UTF-8 validation pass (ASCII is valid UTF-8 by
+  ## definition). Chunk loads are unaligned-safe (`loadu` / `copyMem`).
   var i = start
   let n = if finish < 0: s.len else: min(finish, s.len)
+  when fastjsonScanUseSse2:
+    while i + 16 <= n:
+      if mm_movemask_epi8(mm_loadu_si128(cast[ptr uint64](unsafeAddr s[i]))) != 0:
+        return true
+      i += 16
+  elif fastjsonScanUseNeon:
+    while i + 16 <= n:
+      if vmaxvq_u8(vld1q_u8(unsafeAddr s[i])) >= 0x80'u8:
+        return true
+      i += 16
   while i + 8 <= n:
-    let w = (cast[ptr uint64](unsafeAddr s[i]))[]
+    var w: uint64
+    copyMem(addr w, unsafeAddr s[i], 8)
     if ((w shr 7) and 0x0101010101010101'u64) != 0:
       return true
     i += 8
@@ -488,39 +569,39 @@ proc spanEquals(s: string, startIdx, spanLen: int, literal: static string): bool
     s[startIdx] == literal[0]
   elif literal.len <= 3:
     const expected = loadU32(literal, 0)
-    var a: uint32
+    var a: uint32 = 0
     copyMem(addr a, unsafeAddr s[startIdx], literal.len)
     a == expected
   elif literal.len == 4:
     const expected = loadU32(literal, 0)
-    var a: uint32
+    var a: uint32 = 0
     copyMem(addr a, unsafeAddr s[startIdx], 4)
     a == expected
   elif literal.len <= 7:
     # Overlap trick: compare first 4 + last 4 bytes
     const exp1 = loadU32(literal, 0)
     const exp2 = loadU32(literal, literal.len - 4)
-    var a1, a2: uint32
+    var a1, a2: uint32 = 0
     copyMem(addr a1, unsafeAddr s[startIdx], 4)
     copyMem(addr a2, unsafeAddr s[startIdx + literal.len - 4], 4)
     (a1 == exp1) and (a2 == exp2)
   elif literal.len == 8:
     const expected = loadU64(literal, 0)
-    var a: uint64
+    var a: uint64 = 0
     copyMem(addr a, unsafeAddr s[startIdx], 8)
     a == expected
   elif literal.len <= 15:
     # Overlap trick with uint64: first 8 + last 8
     const exp1 = loadU64(literal, 0)
     const exp2 = loadU64(literal, literal.len - 8)
-    var a1, a2: uint64
+    var a1, a2: uint64 = 0
     copyMem(addr a1, unsafeAddr s[startIdx], 8)
     copyMem(addr a2, unsafeAddr s[startIdx + literal.len - 8], 8)
     (a1 == exp1) and (a2 == exp2)
   elif literal.len == 16:
     const exp1 = loadU64(literal, 0)
     const exp2 = loadU64(literal, 8)
-    var a1, a2: uint64
+    var a1, a2: uint64 = 0
     copyMem(addr a1, unsafeAddr s[startIdx], 8)
     copyMem(addr a2, unsafeAddr s[startIdx + 8], 8)
     (a1 == exp1) and (a2 == exp2)
@@ -595,7 +676,12 @@ proc skipJsonArray(s: string, i: var int) =
   if i < s.len and s[i] == ']':
     inc i
     return
+  let maxItems = currentJsonArrayItemLimit()
+  var itemCount = 0
   while true:
+    if itemCount >= maxItems:
+      jsonError("JSON array item limit exceeds " & $maxItems, i)
+    inc itemCount
     skipJsonValue(s, i)
     eatSpace(s, i)
     if i >= s.len:
@@ -1417,37 +1503,37 @@ proc strEqualsStatic(key: string, literal: static string): bool {.inline.} =
     key[0] == literal[0]
   elif literal.len <= 3:
     const expected = loadU32(literal, 0)
-    var a: uint32
+    var a: uint32 = 0
     copyMem(addr a, unsafeAddr key[0], literal.len)
     a == expected
   elif literal.len == 4:
     const expected = loadU32(literal, 0)
-    var a: uint32
+    var a: uint32 = 0
     copyMem(addr a, unsafeAddr key[0], 4)
     a == expected
   elif literal.len <= 7:
     const exp1 = loadU32(literal, 0)
     const exp2 = loadU32(literal, literal.len - 4)
-    var a1, a2: uint32
+    var a1, a2: uint32 = 0
     copyMem(addr a1, unsafeAddr key[0], 4)
     copyMem(addr a2, unsafeAddr key[literal.len - 4], 4)
     (a1 == exp1) and (a2 == exp2)
   elif literal.len == 8:
     const expected = loadU64(literal, 0)
-    var a: uint64
+    var a: uint64 = 0
     copyMem(addr a, unsafeAddr key[0], 8)
     a == expected
   elif literal.len <= 15:
     const exp1 = loadU64(literal, 0)
     const exp2 = loadU64(literal, literal.len - 8)
-    var a1, a2: uint64
+    var a1, a2: uint64 = 0
     copyMem(addr a1, unsafeAddr key[0], 8)
     copyMem(addr a2, unsafeAddr key[literal.len - 8], 8)
     (a1 == exp1) and (a2 == exp2)
   elif literal.len == 16:
     const exp1 = loadU64(literal, 0)
     const exp2 = loadU64(literal, 8)
-    var a1, a2: uint64
+    var a1, a2: uint64 = 0
     copyMem(addr a1, unsafeAddr key[0], 8)
     copyMem(addr a2, unsafeAddr key[8], 8)
     (a1 == exp1) and (a2 == exp2)
@@ -1656,19 +1742,21 @@ const NeedsEscape: array[256, bool] = block:
   t
 
 # ── JSON-safety scan: find first byte needing JSON escape ──
-# Two backends: a portable SWAR (8 bytes/uint64) and an optional SSE2
-# (nimsimd, 16 bytes/vector) selected by fastjsonScanUseSse2. The SSE2 kernel
-# replaces the earlier {.emit.} SSE2/NEON regions (removed in 073cd40 for pure
-# Nim) as cross-compiler nimsimd intrinsics. It wins on long safe spans and
-# loses on escape-dense/short strings, so the choice is workload-dependent
+# Backends: a portable SWAR (8 bytes/uint64), SSE2 on amd64 and NEON on
+# arm64 (nimsimd, 16 bytes/vector) selected by fastjsonScanUseSse2 /
+# fastjsonScanUseNeon. The SIMD kernels replace the earlier {.emit.}
+# SSE2/NEON regions (removed in 073cd40 for pure Nim) as cross-compiler
+# nimsimd intrinsics. They win on long safe spans and lose on
+# escape-dense/short strings, so the choice is workload-dependent
 # (docs/design/simd-adoption.md, git 073cd40/85747c7).
 
 proc scanSafeJsonBytes(value: string, start: int): int {.inline.} =
   ## Find first byte needing JSON escape from `start`, or value.len if none.
-  ## SSE2 (nimsimd) tests 16 bytes per vector when `fastjsonScanUseSse2`, else
-  ## the portable SWAR tests 8 bytes per uint64; a scalar loop resolves the
-  ## break chunk and the short tail. Unsafe = control byte (<0x20), quote, or
-  ## backslash. Workload-dependent: wins on long safe spans, loses on dense.
+  ## SIMD (nimsimd) tests 16 bytes per vector when `fastjsonScanUseSimd`,
+  ## else the portable SWAR tests 8 bytes per uint64; a scalar loop resolves
+  ## the break chunk and the short tail. Unsafe = control byte (<0x20),
+  ## quote, or backslash. Workload-dependent: wins on long safe spans,
+  ## loses on dense.
   let vlen = value.len
   if vlen == 0: return 0
   var idx = start
@@ -1685,6 +1773,21 @@ proc scanSafeJsonBytes(value: string, start: int): int {.inline.} =
         var b = 0
         while (m and 1) == 0: m = m shr 1; inc b
         return idx + b
+      idx += 16
+  elif fastjsonScanUseNeon:
+    while idx + 16 <= vlen:
+      let d = vld1q_u8(unsafeAddr value[idx])
+      let u = vorrq_u8(vorrq_u8(vcltq_u8(d, vdupq_n_u8(0x20'u8)),
+                                 vceqq_u8(d, vdupq_n_u8(0x22'u8))),
+                       vceqq_u8(d, vdupq_n_u8(0x5c'u8)))
+      if vmaxvq_u8(u) != 0:
+        # Vector hit: rescan the 16-byte chunk scalarly for the first unsafe
+        # byte (exact, and only paid on the terminating chunk).
+        var j = 0
+        while j < 16:
+          if NeedsEscape[ord(value[idx + j])]:
+            return idx + j
+          inc j
       idx += 16
   else:
     while idx + 8 <= vlen:
@@ -2826,6 +2929,7 @@ proc writeValueC(buf: var string, pos: var int, value: JsonAsciiSafeString) =
   cPutStrUnescaped(buf, pos, rawString(value))
 
 proc writeValueC(buf: var string, pos: var int, value: BorrowedString) =
+  ensureRoom(buf, pos, if value.isNil: 2 else: value.len + 2)
   if value.isNil:
     buf[pos] = '"'; buf[pos + 1] = '"'
     pos += 2
@@ -2898,6 +3002,8 @@ proc writeValueC[A, B](buf: var string, pos: var int, value: Table[A, B]) =
       cPutJsonEscaped(buf, pos, k)
     elif A is enum:
       cPutJsonEscaped(buf, pos, $k)
+    else:
+      {.error: "Table key must be string or enum".}
     buf[pos] = ':'; inc pos
     writeValueC(buf, pos, v)
   buf[pos] = '}'; inc pos
@@ -3024,6 +3130,8 @@ proc writeValueC[A, B](buf: var string, pos: var int, value: OrderedTable[A, B])
       cPutJsonEscaped(buf, pos, k)
     elif A is enum:
       cPutJsonEscaped(buf, pos, $k)
+    else:
+      {.error: "OrderedTable key must be string or enum".}
     buf[pos] = ':'; inc pos
     writeValueC(buf, pos, v)
   buf[pos] = '}'; inc pos
@@ -4173,6 +4281,7 @@ proc deserializeDirect*[T](json: string, _: typedesc[T]): T =
 
 ## Returns true if ``json`` is syntactically valid JSON; walks every token with the direct engine.
 proc isValidJsonDirect*(json: string): bool =
+  jsonParseDepth = 0
   try:
     var index = 0
     eatSpace(json, index)

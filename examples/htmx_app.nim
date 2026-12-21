@@ -36,6 +36,25 @@ proc findTodoIndex(id: int): int =
       return i
   return -1
 
+proc escapeHtml(value: string): string =
+  ## Escape untrusted text for HTML substitution (stored-XSS guard).
+  result = newStringOfCap(value.len + 8)
+  for c in value:
+    case c
+    of '&': result.add("&amp;")
+    of '<': result.add("&lt;")
+    of '>': result.add("&gt;")
+    of '"': result.add("&quot;")
+    of '\'': result.add("&#39;")
+    else: result.add(c)
+
+proc parseTodoIdParam(req: Request): tuple[ok: bool, value: int] =
+  try:
+    let id = parseInt(req.params.getOrDefault("id", ""))
+    if id > 0: (true, id) else: (false, 0)
+  except ValueError:
+    (false, 0)
+
 # HTML Templates
 const layoutTemplate = """
 <!DOCTYPE html>
@@ -216,7 +235,7 @@ proc renderTodoItem(todo: JsonNode): string =
       <button class="btn-danger" hx-delete="/api/todos/$2" hx-target="#todo-$2" hx-swap="outerHTML" hx-confirm="Delete this todo?">Delete</button>
     </div>
   </li>
-  """.replace("$1", completedClass).replace("$2", $id).replace("$3", title).replace("$4", toggleClass).replace("$5", toggleText)
+  """.replace("$1", completedClass).replace("$2", $id).replace("$4", toggleClass).replace("$5", toggleText).replace("$3", escapeHtml(title))
 
 proc renderTodoList(): string =
   result = "<ul class=\"todo-list\" id=\"todo-list\">"
@@ -249,7 +268,7 @@ proc renderEditForm(todo: JsonNode): string =
       <button type="button" class="btn-secondary" hx-get="/api/todos/$1" hx-target="#todo-$1" hx-swap="outerHTML">Cancel</button>
     </form>
   </li>
-  """.replace("$1", $id).replace("$2", title)
+  """.replace("$1", $id).replace("$2", escapeHtml(title))
 
 proc main() =
   let app = newExpressApp()
@@ -319,7 +338,11 @@ proc main() =
 
   # GET single todo
   app.getAsync("/api/todos/:id") do (req: Request, res: Response) {.async.}:
-    let id = parseInt(req.params["id"])
+    let parsedId = parseTodoIdParam(req)
+    if not parsedId.ok:
+      res.status(404).json(%*{"error": "Todo not found"})
+      return
+    let id = parsedId.value
     let idx = findTodoIndex(id)
     if idx >= 0:
       if req.isHtmx:
@@ -331,7 +354,11 @@ proc main() =
 
   # GET edit form
   app.getAsync("/api/todos/:id/edit") do (req: Request, res: Response) {.async.}:
-    let id = parseInt(req.params["id"])
+    let parsedId = parseTodoIdParam(req)
+    if not parsedId.ok:
+      res.status(404).json(%*{"error": "Todo not found"})
+      return
+    let id = parsedId.value
     let idx = findTodoIndex(id)
     if idx >= 0:
       res.fragment(renderEditForm(todos[idx]))
@@ -361,7 +388,11 @@ proc main() =
 
   # PUT update todo
   app.putAsync("/api/todos/:id") do (req: Request, res: Response) {.async.}:
-    let id = parseInt(req.params["id"])
+    let parsedId = parseTodoIdParam(req)
+    if not parsedId.ok:
+      res.status(404).json(%*{"error": "Todo not found"})
+      return
+    let id = parsedId.value
     let idx = findTodoIndex(id)
 
     if idx < 0:
@@ -383,7 +414,11 @@ proc main() =
 
   # PATCH toggle todo
   app.patchAsync("/api/todos/:id/toggle") do (req: Request, res: Response) {.async.}:
-    let id = parseInt(req.params["id"])
+    let parsedId = parseTodoIdParam(req)
+    if not parsedId.ok:
+      res.status(404).json(%*{"error": "Todo not found"})
+      return
+    let id = parsedId.value
     let idx = findTodoIndex(id)
 
     if idx < 0:
@@ -401,7 +436,11 @@ proc main() =
 
   # DELETE todo
   app.deleteAsync("/api/todos/:id") do (req: Request, res: Response) {.async.}:
-    let id = parseInt(req.params["id"])
+    let parsedId = parseTodoIdParam(req)
+    if not parsedId.ok:
+      res.status(404).json(%*{"error": "Todo not found"})
+      return
+    let id = parsedId.value
     let idx = findTodoIndex(id)
 
     if idx < 0:
@@ -435,7 +474,7 @@ proc main() =
 
   app.ws proc(ws: WebSocket, message: string, isBinary: bool) =
     echo "WS message received: ", message
-    ws.sendText("{\"type\": \"echo\", \"message\": \"" & message & "\"}")
+    ws.sendText(jsony.toJson(WsStringPayload(`type`: "echo", value: message)))
 
   app.onWsOpen proc(ws: WebSocket) =
     echo "WebSocket client connected"

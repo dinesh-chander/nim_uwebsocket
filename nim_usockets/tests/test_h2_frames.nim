@@ -219,6 +219,29 @@ proc testMultipleFrames() =
   check(f4.isNone, "multi frame 4 none (end of data)")
   echo "Multiple frames: OK"
 
+proc testFrameViewZeroCopy() =
+  var buf = ""
+  serializeData(7, "hello-view", endStream = true, buf)
+  let data = cast[seq[byte]](buf)
+  var pos = 0
+  let parsed = parseH2FrameView(data, pos)
+  check(parsed.isSome, "frame view parsed")
+  let f = parsed.get
+  check(f.frameType == ftData, "frame view type")
+  check(f.streamId == 7, "frame view stream id")
+  check(f.payloadLen == 10, "frame view payload length")
+  check(f.payloadPtr != nil, "frame view payload pointer set")
+  var viewMatches = f.payloadLen == "hello-view".len
+  for i in 0 ..< f.payloadLen:
+    if f.payloadPtr[i] != byte(ord("hello-view"[i])):
+      viewMatches = false
+  check(viewMatches, "frame view payload aliases input")
+  check(pos == buf.len, "frame view advances pos")
+  var emptyPos = 0
+  let emptyParsed = parseH2FrameView(data[0..8], emptyPos)
+  check(emptyParsed.isNone, "frame view with incomplete header returns none")
+  echo "Frame view: OK"
+
 proc testConnectionPreface() =
   check(H2ConnectionPreface == "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", "connection preface value")
   check(H2ConnectionPreface.len == 24, "connection preface length")
@@ -290,6 +313,7 @@ testConnectionPreface()
 testStreamIdReservedBit()
 testTrailersFrame()
 testPushPromiseFrame()
+testFrameViewZeroCopy()
 
 echo ""
 echo "Results: ", passed, " passed, ", failed, " failed"

@@ -9,6 +9,7 @@ type
   ## truncated.
   CacheTagResolver* = proc(req: Req): seq[string] {.closure.}
 
+  ## ``OutputCachePolicy`` type used by the middleware.
   OutputCachePolicy* = object
     ttlSeconds*: int
     varyByHeaders*: seq[string]
@@ -20,6 +21,7 @@ type
     maxTotalBytes*: int
     tagResolver*: CacheTagResolver
 
+  ## ``OutputCacheEntry`` type used by the middleware.
   OutputCacheEntry* = object
     statusCode*: int
     header*: string
@@ -326,9 +328,14 @@ proc buildOutputCacheKey(req: Req, policy: OutputCachePolicy): string {.inline.}
     result.add(req.native.queryStringRaw)
   if policy.varyByHeaders.len > 0:
     for headerName in policy.varyByHeaders:
+      # Length-prefix name and value so distinct (name, value) pairs
+      # cannot collide by shifting a separator across the boundary.
       result.add("|h:")
+      result.add($headerName.len)
+      result.add(":")
       result.add(headerName)
-      result.add("=")
+      result.add($req.get(headerName).len)
+      result.add(":")
       result.add(req.get(headerName))
 
 ## ``store`` is shared by reference across every middleware instance created

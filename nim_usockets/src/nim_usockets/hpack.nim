@@ -465,7 +465,9 @@ proc hpackDecodeString*(data: openArray[byte], pos: var int): string =
     raise newException(HpackError, "HPACK string length exceeds limit: " & $strLen)
   if pos + strLen > data.len:
     raise newException(HpackError, "HPACK string length exceeds data")
-  if huffmanFlag:
+  if strLen == 0:
+    result = ""
+  elif huffmanFlag:
     result = huffmanDecodeStr(data.toOpenArray(pos, pos + strLen - 1))
   else:
     result = newString(strLen)

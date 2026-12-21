@@ -1,3 +1,4 @@
+import std/net
 import nim_fasthttpclient/types
 import nim_fasthttpclient/client
 import nim_usockets/usockets
@@ -12,7 +13,14 @@ template check(cond: bool, msg: string) =
     failed += 1
     echo "FAIL: ", msg
 
-const TestPort = 9877
+var TestPort = 0
+
+proc pickFreePort(): int =
+  ## Bind port 0, read the kernel-assigned ephemeral port, then release it.
+  var sock = newSocket()
+  sock.bindAddr(port = Port(0), address = "")
+  result = int(sock.getLocalAddr()[1])
+  sock.close()
 const TestHost = "127.0.0.1"
 const ResponseBody = """{"status":"ok"}"""
 
@@ -62,6 +70,7 @@ proc setupServer() =
   us_socket_context_on_close(0, serverCtx, onServerClose)
   us_socket_context_on_end(0, serverCtx, onServerEnd)
   us_socket_context_on_connect_error(0, serverCtx, onServerConnectError)
+  TestPort = pickFreePort()
   serverListenSocket = us_socket_context_listen(0, serverCtx, TestHost, cint(TestPort), 0, 0)
 
 proc teardownServer() =
@@ -111,7 +120,7 @@ proc startNextPhase() =
       httpClient.post("http://" & TestHost & ":" & $TestPort & "/data", """{"key":"val"}""", onPostCb)
     of 2:
       echo "--- Integration: Connect Error ---"
-      httpClient.get("http://" & TestHost & ":19999/nothing", onErrCb)
+      httpClient.get("http://" & TestHost & ":" & $pickFreePort() & "/nothing", onErrCb)
     else:
       stopLoop(httpClient)
 

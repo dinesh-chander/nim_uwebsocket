@@ -190,7 +190,7 @@ proc bindTemplatePairs*(templateText: string, keyVals: openArray[(string, string
 
 proc appendTodoJson(builder: var JsonBuilder, todo: Todo) =
   builder.add("""{"id":""")
-  builder.addInt(todo.id)
+  builder.addInt(int(todo.id))
   builder.add(""","title":""")
   builder.addEscaped(todo.title)
   builder.add(""","completed":""")
@@ -235,7 +235,7 @@ proc todoItemLocals*(todo: Todo): FastMap[string] =
   discard result.put("checked", if todo.completed: " checked" else: "")
   discard result.put("done_class", if todo.completed: "done" else: "")
 
-proc renderTodoItemFast*(itemTemplate: string, id: int, titleRaw: string, completed: bool): string =
+proc renderTodoItemFast*(itemTemplate: string, id: int64, titleRaw: string, completed: bool): string =
   let idText = $id
   let title = htmlEscape(titleRaw)
   let checked = if completed: " checked" else: ""
@@ -250,7 +250,7 @@ proc renderTodoItemFast*(itemTemplate: string, id: int, titleRaw: string, comple
 proc renderTodoItem*(itemTemplate: string, todo: Todo): string =
   renderTodoItemFast(itemTemplate, todo.id, todo.title, todo.completed)
 
-proc appendTodoItemTemplateFast*(buf: var PageBuffer, tpl: FastTemplate, id: int, titleRaw: string, completed: bool) =
+proc appendTodoItemTemplateFast*(buf: var PageBuffer, tpl: FastTemplate, id: int64, titleRaw: string, completed: bool) =
   ## Template-driven hot path: append precompiled item template into paged buffer.
   let checked = if completed: " checked" else: ""
   let doneClass = if completed: "done" else: ""
@@ -259,7 +259,7 @@ proc appendTodoItemTemplateFast*(buf: var PageBuffer, tpl: FastTemplate, id: int
     buf.add(tpl.parts[i])
     case tpl.keys[i]
     of fkId:
-      buf.addInt(id)
+      buf.addInt(int(id))
     of fkTitle:
       buf.addHtmlEscaped(titleRaw)
     of fkChecked:
@@ -273,7 +273,7 @@ proc appendTodoItemTemplateFast*(buf: var PageBuffer, tpl: FastTemplate, id: int
 proc appendTodoItemTemplateFast*(
   buf: var PageBuffer,
   tpl: FastTemplate,
-  id: int,
+  id: int64,
   titlePtr: pointer,
   titleLen: int,
   completed: bool
@@ -286,7 +286,7 @@ proc appendTodoItemTemplateFast*(
     buf.add(tpl.parts[i])
     case tpl.keys[i]
     of fkId:
-      buf.addInt(id)
+      buf.addInt(int(id))
     of fkTitle:
       buf.addHtmlEscaped(titlePtr, titleLen)
     of fkChecked:
@@ -297,11 +297,11 @@ proc appendTodoItemTemplateFast*(
       discard
   buf.add(tpl.parts[^1])
 
-proc appendTodoItemTemplateFast*(buf: var PageBuffer, itemTemplate: string, id: int, titleRaw: string, completed: bool) =
+proc appendTodoItemTemplateFast*(buf: var PageBuffer, itemTemplate: string, id: int64, titleRaw: string, completed: bool) =
   ## Backward-compatible wrapper that still benefits from cached compile.
   buf.appendTodoItemTemplateFast(getFastItemTemplate(itemTemplate), id, titleRaw, completed)
 
-proc appendTodoItemTemplateFast*(dst: var string, tpl: FastTemplate, id: int, titlePtr: pointer, titleLen: int, completed: bool) =
+proc appendTodoItemTemplateFast*(dst: var string, tpl: FastTemplate, id: int64, titlePtr: pointer, titleLen: int, completed: bool) =
   ## Lower-copy variant that appends rendered item directly into one output string.
   let checked = if completed: " checked" else: ""
   let doneClass = if completed: "done" else: ""
@@ -310,7 +310,7 @@ proc appendTodoItemTemplateFast*(dst: var string, tpl: FastTemplate, id: int, ti
     dst.add(tpl.parts[i])
     case tpl.keys[i]
     of fkId:
-      dst.addInt(id)
+      dst.addInt(int(id))
     of fkTitle:
       dst.addHtmlEscaped(titlePtr, titleLen)
     of fkChecked:
@@ -325,7 +325,7 @@ proc appendTodoItemPlannedFast*(
   dst: var PageBuffer,
   plan: TodoItemRenderPlan,
   tpl: FastTemplate,
-  id: int,
+  id: int64,
   titlePtr: pointer,
   titleLen: int,
   completed: bool
@@ -336,7 +336,7 @@ proc appendTodoItemPlannedFast*(
     return
 
   var encodedId: array[24, char]
-  let idView = encodeIntAscii(id, encodedId)
+  let idView = encodeIntAscii(int(id), encodedId)
   let idPtr = addr encodedId[idView.start]
   let segs =
     if completed:
@@ -392,7 +392,7 @@ proc appendTodoItemPlannedFast*(
   dst: var string,
   plan: TodoItemRenderPlan,
   tpl: FastTemplate,
-  id: int,
+  id: int64,
   titlePtr: pointer,
   titleLen: int,
   completed: bool
@@ -403,19 +403,19 @@ proc appendTodoItemPlannedFast*(
     return
 
   dst.add(plan.segments[0])
-  dst.addInt(id)
+  dst.addInt(int(id))
   dst.add(plan.segments[1])
   if completed:
     dst.add("done")
   dst.add(plan.segments[2])
-  dst.addInt(id)
+  dst.addInt(int(id))
   dst.add(plan.segments[3])
   if completed:
     dst.add(" checked")
   dst.add(plan.segments[4])
   dst.addHtmlEscaped(titlePtr, titleLen)
   dst.add(plan.segments[5])
-  dst.addInt(id)
+  dst.addInt(int(id))
   dst.add(plan.segments[6])
 
 proc appendTodoCountFromRemainingFast*(dst: var string, tpl: FastTemplate, remaining: int, oob: bool) =

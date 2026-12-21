@@ -446,6 +446,35 @@ template benchmark(benchName: string, bpo: int, body: untyped) {.dirty.} =
       throughputMBs: tput
     )
 
+template benchmarkWithRestore(benchName: string, bpo: int, restore: untyped, body: untyped) {.dirty.} =
+  ## Like `benchmark`, but `restore` runs once before warmup and once before
+  ## each timed batch, never inside the timed inner loop.
+  block:
+    restore()
+    for _ in 0 ..< WarmupIters:
+      body()
+    var totalOps = 0'i64
+    let startTime = getMonoTime()
+    var elapsed: int64 = 0
+    while elapsed < MinDurationNs:
+      restore()
+      for _ in 0 ..< 10_000:
+        body()
+      totalOps += 10_000
+      elapsed = (getMonoTime() - startTime).inNanoseconds
+    let nsOp = float64(elapsed) / float64(totalOps)
+    let ops = 1e9 / nsOp
+    let tput = if bpo > 0: float64(bpo) * ops / (1024.0 * 1024.0) else: 0.0
+    results.add BenchResult(
+      name: benchName,
+      iterations: totalOps,
+      totalNs: elapsed,
+      nsPerOp: nsOp,
+      opsPerSec: ops,
+      bytesPerOp: bpo,
+      throughputMBs: tput
+    )
+
 proc formatOps(ops: float64): string =
   if ops >= 1e6: fmt"{ops / 1e6:.2f}M"
   elif ops >= 1e3: fmt"{ops / 1e3:.2f}K"
@@ -494,7 +523,7 @@ proc main() =
   echo ""
   echo "WebSocket Benchmarks"
   echo "===================="
-  echo fmt"  Platform: macOS ARM64 | Nim {NimVersion}"
+  echo fmt"  Platform: {hostCPU} {hostOS} | Nim {NimVersion}"
   echo fmt"  Min duration: {MinDurationNs div 1_000_000}ms per benchmark"
   echo ""
 
@@ -542,9 +571,7 @@ proc main() =
     var buf64 = newSeq[byte](64)
     for i in 0 ..< 64: buf64[i] = byte(i)
     var bufCopy64 = buf64
-    benchmark("unmaskInPlace (64B aligned)", 64):
-      copyMem(addr buf64[0], addr bufCopy64[0], 64)
-      unmaskInPlace(buf64, 0, 64, mask[0], mask[1], mask[2], mask[3])
+    benchmarkWithRestore("unmaskInPlace (64B aligned)", 64, proc() = copyMem(addr buf64[0], addr bufCopy64[0], 64), proc() = unmaskInPlace(buf64, 0, 64, mask[0], mask[1], mask[2], mask[3]))
     for r in results: report(r)
     results.setLen(0)
 
@@ -552,9 +579,7 @@ proc main() =
     var buf1k = newSeq[byte](1024)
     for i in 0 ..< 1024: buf1k[i] = byte(i and 0xFF)
     var bufCopy1k = buf1k
-    benchmark("unmaskInPlace (1KB aligned)", 1024):
-      copyMem(addr buf1k[0], addr bufCopy1k[0], 1024)
-      unmaskInPlace(buf1k, 0, 1024, mask[0], mask[1], mask[2], mask[3])
+    benchmarkWithRestore("unmaskInPlace (1KB aligned)", 1024, proc() = copyMem(addr buf1k[0], addr bufCopy1k[0], 1024), proc() = unmaskInPlace(buf1k, 0, 1024, mask[0], mask[1], mask[2], mask[3]))
     for r in results: report(r)
     results.setLen(0)
 
@@ -562,9 +587,7 @@ proc main() =
     var buf1kU = newSeq[byte](1024 + 3)
     for i in 0 ..< 1024: buf1kU[3 + i] = byte(i and 0xFF)
     var bufCopy1kU = buf1kU
-    benchmark("unmaskInPlace (1KB unaligned +3)", 1024):
-      copyMem(addr buf1kU[0], addr bufCopy1kU[0], buf1kU.len)
-      unmaskInPlace(buf1kU, 3, 1024, mask[0], mask[1], mask[2], mask[3])
+    benchmarkWithRestore("unmaskInPlace (1KB unaligned +3)", 1024, proc() = copyMem(addr buf1kU[0], addr bufCopy1kU[0], buf1kU.len), proc() = unmaskInPlace(buf1kU, 3, 1024, mask[0], mask[1], mask[2], mask[3]))
     for r in results: report(r)
     results.setLen(0)
 
@@ -572,9 +595,7 @@ proc main() =
     var buf64k = newSeq[byte](65536)
     for i in 0 ..< 65536: buf64k[i] = byte(i and 0xFF)
     var bufCopy64k = buf64k
-    benchmark("unmaskInPlace (64KB aligned)", 65536):
-      copyMem(addr buf64k[0], addr bufCopy64k[0], 65536)
-      unmaskInPlace(buf64k, 0, 65536, mask[0], mask[1], mask[2], mask[3])
+    benchmarkWithRestore("unmaskInPlace (64KB aligned)", 65536, proc() = copyMem(addr buf64k[0], addr bufCopy64k[0], 65536), proc() = unmaskInPlace(buf64k, 0, 65536, mask[0], mask[1], mask[2], mask[3]))
     for r in results: report(r)
     results.setLen(0)
 
@@ -619,7 +640,6 @@ proc main() =
     var fin: bool
     var compressed: bool
     benchmark("decodeWsFrame (64B text masked)", 64):
-      copyMem(addr frameData64[0], unsafeAddr rawFrame64[0], rawFrame64.len)
       let r {.used.} = decodeWebSocketFrame(frameData64, 0, opcode, payload, consumed, fin, compressed, false)
     for r in results: report(r)
     results.setLen(0)
@@ -633,7 +653,6 @@ proc main() =
     var fin: bool
     var compressed: bool
     benchmark("decodeWsFrame (1KB text masked)", 1024):
-      copyMem(addr frameData1k[0], unsafeAddr rawFrame1k[0], rawFrame1k.len)
       let r {.used.} = decodeWebSocketFrame(frameData1k, 0, opcode, payload, consumed, fin, compressed, false)
     for r in results: report(r)
     results.setLen(0)
@@ -647,7 +666,6 @@ proc main() =
     var fin: bool
     var compressed: bool
     benchmark("decodeWsFrame (64KB binary masked)", 65536):
-      copyMem(addr frameData64k[0], unsafeAddr rawFrame64k[0], rawFrame64k.len)
       let r {.used.} = decodeWebSocketFrame(frameData64k, 0, opcode, payload, consumed, fin, compressed, false)
     for r in results: report(r)
     results.setLen(0)

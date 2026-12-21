@@ -1,5 +1,11 @@
 ## SQLite-backed Todo model layer (M in MVC)
 ## Exposes an async client API over SQLite operations.
+##
+## NOTE: `*Blocking` procs and the `AsyncTodoClient` wrappers run synchronous
+## SQLite calls on the calling thread; the `{.async.}` wrappers do not offload.
+## Read-heavy fragment/count paths in `todo_controller` run through
+## `runOffload`. Mutation wrappers are example-only: offload them before use
+## on a production event loop.
 
 import std/[options, asyncdispatch]
 
@@ -21,7 +27,7 @@ type
   TodoDbError* = object of CatchableError
 
   Todo* = object
-    id*: int
+    id*: int64
     title*: string
     completed*: bool
     createdAt*: string
@@ -44,7 +50,7 @@ type
     stmtDelete: StmtHandle
 
   TodoFragmentRowHandler* = proc(
-    id: int,
+    id: int64,
     titlePtr: pointer,
     titleLen: int,
     completed: bool
@@ -87,6 +93,8 @@ proc sqlite3_step(stmt: StmtHandle): cint
   {.cdecl, importc: "sqlite3_step", header: "<sqlite3.h>".}
 proc sqlite3_bind_int(stmt: StmtHandle, idx: cint, value: cint): cint
   {.cdecl, importc: "sqlite3_bind_int", header: "<sqlite3.h>".}
+proc sqlite3_bind_int64(stmt: StmtHandle, idx: cint, value: int64): cint
+  {.cdecl, importc: "sqlite3_bind_int64", header: "<sqlite3.h>".}
 proc sqlite3_bind_text(
   stmt: StmtHandle,
   idx: cint,
@@ -96,6 +104,8 @@ proc sqlite3_bind_text(
 ): cint {.cdecl, importc: "sqlite3_bind_text", header: "<sqlite3.h>".}
 proc sqlite3_column_int(stmt: StmtHandle, col: cint): cint
   {.cdecl, importc: "sqlite3_column_int", header: "<sqlite3.h>".}
+proc sqlite3_column_int64(stmt: StmtHandle, col: cint): int64
+  {.cdecl, importc: "sqlite3_column_int64", header: "<sqlite3.h>".}
 proc sqlite3_column_text(stmt: StmtHandle, col: cint): cstring
   {.cdecl, importc: "sqlite3_column_text", header: "<sqlite3.h>".}
 proc sqlite3_column_bytes(stmt: StmtHandle, col: cint): cint
@@ -160,7 +170,7 @@ proc finalizeStmt(stmt: var StmtHandle) =
 
 proc todoFromStmt(stmt: StmtHandle): Todo =
   Todo(
-    id: sqlite3_column_int(stmt, 0).int,
+    id: sqlite3_column_int64(stmt, 0),
     title: colText(stmt, 1),
     completed: sqlite3_column_int(stmt, 2) != 0,
     createdAt: colText(stmt, 3)
@@ -235,7 +245,7 @@ proc listTodosFragmentBlocking(client: AsyncTodoClient): seq[Todo] =
     let stepRc = sqlite3_step(stmt)
     if stepRc == SQLITE_ROW:
       result.add(Todo(
-        id: sqlite3_column_int(stmt, 0).int,
+        id: sqlite3_column_int64(stmt, 0),
         title: colText(stmt, 1),
         completed: sqlite3_column_int(stmt, 2) != 0,
         createdAt: ""
@@ -289,7 +299,7 @@ proc streamTodosFragmentBlocking*(client: AsyncTodoClient, onRow: TodoFragmentRo
   while true:
     let stepRc = sqlite3_step(stmt)
     if stepRc == SQLITE_ROW:
-      let id = sqlite3_column_int(stmt, 0).int
+      let id = sqlite3_column_int64(stmt, 0)
       let titleText = sqlite3_column_text(stmt, 1)
       let titleLen = sqlite3_column_bytes(stmt, 1).int
       let titlePtr =
@@ -323,13 +333,13 @@ proc streamTodosFragmentWindowBlocking*(
   defer:
     discard sqlite3_reset(stmt)
 
-  checkOk(sqlite3_bind_int(stmt, 1, limit.cint), client.repo.db, "failed to bind window limit")
-  checkOk(sqlite3_bind_int(stmt, 2, offset.cint), client.repo.db, "failed to bind window offset")
+  checkOk(sqlite3_bind_int64(stmt, 1, limit.int64), client.repo.db, "failed to bind window limit")
+  checkOk(sqlite3_bind_int64(stmt, 2, offset.int64), client.repo.db, "failed to bind window offset")
 
   while true:
     let stepRc = sqlite3_step(stmt)
     if stepRc == SQLITE_ROW:
-      let id = sqlite3_column_int(stmt, 0).int
+      let id = sqlite3_column_int64(stmt, 0)
       let titleText = sqlite3_column_text(stmt, 1)
       let titleLen = sqlite3_column_bytes(stmt, 1).int
       let titlePtr =
@@ -346,7 +356,7 @@ proc streamTodosFragmentWindowBlocking*(
     else:
       raiseDb(client.repo.db, "failed to stream windowed todo fragment rows")
 
-proc getTodoBlocking(client: AsyncTodoClient, id: int): Option[Todo] =
+proc getTodoBlocking(client: AsyncTodoClient, id: int64): Option[Todo] =
   if client == nil or client.repo == nil:
     raise newException(TodoDbError, "database client is closed")
 
@@ -355,7 +365,7 @@ proc getTodoBlocking(client: AsyncTodoClient, id: int): Option[Todo] =
   defer:
     discard sqlite3_reset(stmt)
 
-  checkOk(sqlite3_bind_int(stmt, 1, id.cint), client.repo.db, "failed to bind todo id")
+  checkOk(sqlite3_bind_int64(stmt, 1, id), client.repo.db, "failed to bind todo id")
 
   let stepRc = sqlite3_step(stmt)
   if stepRc == SQLITE_ROW:
@@ -383,7 +393,7 @@ proc createTodoBlocking(client: AsyncTodoClient, title: string, completed: bool)
     raiseDb(client.repo.db, "failed to insert todo")
 
   # Fallback for SQLite builds without RETURNING support.
-  let newId = sqlite3_last_insert_rowid(client.repo.db).int
+  let newId = sqlite3_last_insert_rowid(client.repo.db)
   let maybeTodo = getTodoBlocking(client, newId)
   if maybeTodo.isNone:
     raise newException(TodoDbError, "failed to load created todo")
@@ -391,7 +401,7 @@ proc createTodoBlocking(client: AsyncTodoClient, title: string, completed: bool)
 
 proc updateTodoBlocking(
   client: AsyncTodoClient,
-  id: int,
+  id: int64,
   title: Option[string],
   completed: Option[bool]
 ): Option[Todo] =
@@ -413,7 +423,7 @@ proc updateTodoBlocking(
   else:
     checkOk(sqlite3_bind_null(stmt, 2), client.repo.db, "failed to bind null completed")
 
-  checkOk(sqlite3_bind_int(stmt, 3, id.cint), client.repo.db, "failed to bind updated id")
+  checkOk(sqlite3_bind_int64(stmt, 3, id), client.repo.db, "failed to bind updated id")
 
   let stepRc = sqlite3_step(stmt)
   if stepRc == SQLITE_ROW:
@@ -422,7 +432,7 @@ proc updateTodoBlocking(
     return none(Todo)
   raiseDb(client.repo.db, "failed to update todo")
 
-proc deleteTodoBlocking(client: AsyncTodoClient, id: int): bool =
+proc deleteTodoBlocking(client: AsyncTodoClient, id: int64): bool =
   if client == nil or client.repo == nil:
     raise newException(TodoDbError, "database client is closed")
 
@@ -431,7 +441,7 @@ proc deleteTodoBlocking(client: AsyncTodoClient, id: int): bool =
   defer:
     discard sqlite3_reset(stmt)
 
-  checkOk(sqlite3_bind_int(stmt, 1, id.cint), client.repo.db, "failed to bind delete id")
+  checkOk(sqlite3_bind_int64(stmt, 1, id), client.repo.db, "failed to bind delete id")
   let stepRc = sqlite3_step(stmt)
   if stepRc == SQLITE_ROW:
     return true
@@ -508,7 +518,7 @@ proc streamTodosFragmentWindow*(
 ): Future[int] {.async.} =
   result = streamTodosFragmentWindowBlocking(client, offset, limit, onRow)
 
-proc getTodo*(client: AsyncTodoClient, id: int): Future[Option[Todo]] {.async.} =
+proc getTodo*(client: AsyncTodoClient, id: int64): Future[Option[Todo]] {.async.} =
   result = getTodoBlocking(client, id)
 
 proc createTodo*(client: AsyncTodoClient, title: string, completed: bool): Future[Todo] {.async.} =
@@ -516,11 +526,11 @@ proc createTodo*(client: AsyncTodoClient, title: string, completed: bool): Futur
 
 proc updateTodo*(
   client: AsyncTodoClient,
-  id: int,
+  id: int64,
   title: Option[string],
   completed: Option[bool]
 ): Future[Option[Todo]] {.async.} =
   result = updateTodoBlocking(client, id, title, completed)
 
-proc deleteTodo*(client: AsyncTodoClient, id: int): Future[bool] {.async.} =
+proc deleteTodo*(client: AsyncTodoClient, id: int64): Future[bool] {.async.} =
   result = deleteTodoBlocking(client, id)

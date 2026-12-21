@@ -5,10 +5,12 @@ import std/[asyncdispatch, strutils]
 import common
 
 type
+  ## Enumeration of ``TrailingSlashMode`` values.
   TrailingSlashMode* = enum
     tsmTrim
     tsmAppend
 
+  ## Configuration options for the normalize path middleware.
   NormalizePathOptions* = object
     trailingSlash*: TrailingSlashMode
     mergeDuplicateSlashes*: bool

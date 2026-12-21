@@ -2452,6 +2452,7 @@ proc embedView*(app: ExpressApp, name: string, content: string, pairs: openArray
     GC_unref(cast[CompiledTemplate](oldPlan))
   let compiled = compileTemplate(content)
   compiled.cachedRender = renderTemplateWithPairs(compiled, pairs)
+  compiled.cachedResponse.pairsHash = templatePairsHash(pairs)
   GC_ref(compiled)
   discard app.embeddedViewPlans.put(name, cast[pointer](compiled))
 
@@ -3385,14 +3386,19 @@ proc notifyAsyncDisconnectByRemoteIpForTest*(remoteIp: string) =
 proc notifyAsyncDisconnectForTest*(remoteIp: string, requestSeq: uint64, socketKey: uint64) =
   notifyAsyncDisconnect(remoteIp, requestSeq, socketKey)
 
-proc cancelTimedOutFuture(fut: Future[void]) {.inline.} =
-  if fut == nil or fut.finished:
-    return
-  when compiles(cancel(fut)):
-    try:
-      cancel(fut)
-    except CatchableError:
-      discard
+## Abandon a timed-out future: Nim asyncdispatch futures have no cancel
+## operation, so the future is left to complete on its own. This proc
+## deliberately does not mark the request cancelled: every caller sends
+## the terminal 504 via ``markRequestTimedOut`` immediately afterwards,
+## and that send must happen first, because ``send`` drops writes for a
+## cancelled request (``shouldDropLateWrite``). Marking cancelled here
+## would drop the 504 and leave the dispatch stall fallback to send 500.
+## ``markRequestTimedOut`` fires the ``cancelHook`` and marks the request
+## cancelled after the 504 is sent, so in-flight handlers/middleware can
+## abort cooperatively and their late writes are dropped.
+proc abandonTimedOutFuture(req: Request, fut: Future[void]) {.inline.} =
+  discard req
+  discard fut
 
 proc runSyncMiddlewares(app: ExpressApp, req: Request, res: Response, middlewares: seq[SyncNextMiddleware]): bool =
   var idx = 0
@@ -3466,7 +3472,7 @@ proc executeRouteHandler(
         let handlerFuture = matchedRoute.asyncHandler(req, res)
         if remainingMs >= 0:
           if remainingMs == 0 or not await handlerFuture.withTimeout(max(1, remainingMs)):
-            cancelTimedOutFuture(handlerFuture)
+            abandonTimedOutFuture(req, handlerFuture)
             markRequestTimedOut(app, req, res)
         else:
           await handlerFuture
@@ -3521,7 +3527,7 @@ proc runMiddlewaresAndHandler(
       let remaining = requestTimeoutRemainingMs(req)
       if remaining >= 0:
         if remaining == 0 or not await middlewareFuture.withTimeout(max(1, remaining)):
-          cancelTimedOutFuture(middlewareFuture)
+          abandonTimedOutFuture(req, middlewareFuture)
           markRequestTimedOut(app, req, res)
           state.shouldContinue = false
           return
@@ -3532,7 +3538,7 @@ proc runMiddlewaresAndHandler(
         if remainingAfterMiddleware >= 0:
           if remainingAfterMiddleware == 0 or
              not await nextState.future.withTimeout(max(1, remainingAfterMiddleware)):
-            cancelTimedOutFuture(nextState.future)
+            abandonTimedOutFuture(req, nextState.future)
             markRequestTimedOut(app, req, res)
             state.shouldContinue = false
             return
@@ -3757,7 +3763,7 @@ proc scheduleExistingAsyncFuture(app: ExpressApp, req: Request, res: Response, f
     if not res.finished:
       res.status(503).set("connection", "close")
       res.send("server busy")
-    cancelTimedOutFuture(fut)
+    abandonTimedOutFuture(req, fut)
     if req != nil:
       discard req.notifyRequestTimeout()
     return false

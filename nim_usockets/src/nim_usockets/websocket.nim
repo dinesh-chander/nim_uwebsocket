@@ -7,6 +7,7 @@ import ws_simd
 export usockets
 
 type
+  ## WebSocket frame opcodes for data and control frames.
   WebSocketOpcode* = enum
     wsContinuation = 0x0
     wsText = 0x1
@@ -15,17 +16,20 @@ type
     wsPing = 0x9
     wsPong = 0xA
 
+  ## Lifecycle state of a websocket connection.
   WebSocketState* = enum
     wsConnecting
     wsOpen
     wsClosing
     wsClosed
 
+  ## Decoded websocket message with opcode and final-frame flag.
   WebSocketMessage* = object
     data*: string
     opcode*: WebSocketOpcode
     isFinal*: bool
 
+  ## WebSocket connection state used by the standalone websocket codec.
   WebSocketConnection* = ref object
     socket*: UsSocketPtr
     buffer*: string
@@ -34,6 +38,7 @@ type
     state*: WebSocketState
     fragmentOpcode*: WebSocketOpcode
 
+  ## Callbacks for websocket open, message, close, ping and pong events.
   WebSocketHandler* = object
     onOpen*: proc(ws: WebSocketConnection) {.closure.}
     onMessage*: proc(ws: WebSocketConnection, message: string, isBinary: bool) {.closure.}

@@ -1,4 +1,4 @@
-import std/[base64, os, osproc, streams, strtabs, strutils, unittest]
+import std/[base64, net, os, osproc, streams, strtabs, strutils, times, unittest]
 import libdeflate_gzip
 
 include ../src/nim_usockets/http
@@ -194,36 +194,19 @@ s.close()
 const
   LivePort = 9321
 
-proc waitForServerWarmup() =
-  sleep(1500)
-
-proc compileExpressFixture(repoRoot, serverBin: string) =
-  let nimExe = findExe("nim")
-  if nimExe.len == 0:
-    raise newException(OSError, "nim executable not found in PATH")
-  # macOS GCD builds of uSockets need CoreFoundation at link time; Linux needs
-  # pthread/dl. uSockets.a is packed with llvm-ar as clang LTO bitcode, so the
-  # link needs --cc:clang and -flto (mirrors harness/common.sh). Wrong flags
-  # here fail the fixture compile with a bare exit 1.
-  let linkFlags =
-    when defined(macosx):
-      "--passL:\"-flto\" --passL:\"nim_usockets/usockets/uSockets.a -framework CoreFoundation\""
-    else:
-      "--passL:\"-flto\" --passL:\"nim_usockets/usockets/uSockets.a -lpthread -ldl\""
-  var cmd = "\"" & nimExe & "\" c -d:release --cc:clang"
-  cmd.add " --path:nim_utils/src --path:nim_usockets/src"
-  cmd.add " --path:vendor/zippy/src --path:vendor/checksums --path:vendor/nimsimd/src"
-  cmd.add " " & linkFlags
-  cmd.add " -o:\"" & serverBin & "\""
-  cmd.add " nim_express/tests/ws_permessage_deflate_integration_server.nim"
-  let (compileOut, exitCode) = execCmdEx(
-    cmd,
-    options = {poUsePath, poStdErrToStdOut},
-    workingDir = repoRoot
-  )
-  if exitCode != 0:
-    echo "[fixture compile failed]\n" & compileOut
-  check exitCode == 0
+proc waitForServerReady(port: int) =
+  ## Poll TCP readiness instead of sleeping a fixed duration.
+  let deadline = epochTime() + 10.0
+  while epochTime() < deadline:
+    var sock = newSocket()
+    try:
+      sock.connect("127.0.0.1", Port(port))
+      sock.close()
+      return
+    except CatchableError:
+      sock.close()
+      sleep(50)
+  raise newException(IOError, "fixture server did not become ready on port " & $port)
 
 suite "WebSocket permessage-deflate integration":
   test "upgrade negotiation and compressed echo frame round-trip":
@@ -341,7 +324,8 @@ suite "WebSocket permessage-deflate integration":
     let logPath = repoRoot / "nim_express" / "tests" / "ws_permessage_deflate_integration_server.log"
     if fileExists(logPath):
       removeFile(logPath)
-    compileExpressFixture(repoRoot, serverBin)
+    checkpoint("fixture server not built; run `make ws-permessage-deflate-fixture` first")
+    check fileExists(serverBin)
 
     var serverProc: Process
     try:
@@ -353,7 +337,7 @@ suite "WebSocket permessage-deflate integration":
           "NIM_EXPRESS_WS_LOG": logPath
         })
       )
-      waitForServerWarmup()
+      waitForServerReady(LivePort)
       let probeScript =
         "set -euo pipefail\n" &
         "for i in 1 2 3; do\n" &

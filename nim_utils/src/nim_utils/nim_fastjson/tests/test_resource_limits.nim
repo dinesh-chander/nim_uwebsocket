@@ -36,6 +36,14 @@ suite "nim_fastjson resource limits":
     expect JsonError:
       discard fj.deserialize("[1,2,3,4]", seq[int])
 
+  test "maxArrayItems is enforced by isValidJson skip path":
+    var opts = defaultFastJsonOptions()
+    opts.maxArrayItems = 3
+    let fj = initFastJson(opts)
+    check fj.isValidJson("[1,2,3]")
+    check not fj.isValidJson("[1,2,3,4]")
+    check not fj.isValidJson("{\"a\":[1,2,3,4]}")
+
   test "disabled limits allow larger payloads":
     var opts = defaultFastJsonOptions()
     opts.maxInputBytes = 0

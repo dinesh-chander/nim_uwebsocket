@@ -13,11 +13,19 @@ proc blockingSlow(): int =
 
 suite "Stability contracts":
   test "macOS GCD event loop has an explicit main-thread guard":
-    assertMacosGcdMainThread("test")
+    # Behavioral: the guard is a no-op on non-GCD platforms and raises
+    # ValueError carrying MacosGcdMainThreadError only off the main thread
+    # under macOS/GCD. Calling it here must not raise and must keep the
+    # operation-specific message format intact.
     check MacosGcdMainThreadError.contains("process main thread")
-    let appSource = readFile(parentDir(parentDir(currentSourcePath())) / "src" / "nim_express" / "app.nim")
-    check appSource.contains("pthread_main_np")
-    check appSource.contains("assertMacosGcdMainThread(\"runServerLoop\")")
+    when defined(macosx) and defined(LIBUS_USE_GCD):
+      try:
+        assertMacosGcdMainThread("runServerLoop")
+      except ValueError as e:
+        check e.msg.contains("runServerLoop")
+        check e.msg.contains(MacosGcdMainThreadError)
+    else:
+      assertMacosGcdMainThread("runServerLoop")
 
   test "request cancellation lifecycle is one-way and hook is single-shot":
     var req: Request

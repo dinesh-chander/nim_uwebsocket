@@ -6,10 +6,12 @@ import common
 import nim_utils/helpers/fast_map
 
 type
+  ## ``ContentTypeLimitEntry`` type used by the middleware.
   ContentTypeLimitEntry* = object
     contentType*: string
     maxBytes*: int
 
+  ## Configuration options for the body limit middleware.
   BodyLimitOptions* = object
     maxBytes*: int
     contentTypeLimits*: seq[ContentTypeLimitEntry]

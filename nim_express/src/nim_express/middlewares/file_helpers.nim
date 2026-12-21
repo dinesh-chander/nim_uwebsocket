@@ -6,7 +6,9 @@ import ../compression_codec
 import nim_utils/helpers/fast_map
 
 const
+  ## ``DefaultStaticFallbackMaxBytes`` type used by the middleware.
   DefaultStaticFallbackMaxBytes* = 8 * 1024 * 1024
+  ## ``DefaultStaticFallbackOversizeStatus`` type used by the middleware.
   DefaultStaticFallbackOversizeStatus* = 413
 
 ## Static file metadata cache.
@@ -24,16 +26,26 @@ const
 ## are still rejected on every request because validation happens before
 ## the cache lookup.
 const
+  ## ``StaticMetaCacheTtlSeconds`` type used by the middleware.
   StaticMetaCacheTtlSeconds* = 2
+  ## ``StaticMetaCacheMaxEntries`` type used by the middleware.
   StaticMetaCacheMaxEntries* = 4096
 
+## Public type ``StaticMeta``.
 type StaticMeta* = object
+  ## ``path`` field.
   path*: string
+  ## ``fileInfo`` field.
   fileInfo*: FileInfo
+  ## ``etag`` field.
   etag*: string
+  ## ``lastModified`` field.
   lastModified*: string
+  ## ``headerBlock`` field.
   headerBlock*: string
+  ## ``mtimeEpoch`` field.
   mtimeEpoch*: float64
+  ## ``insertedAt`` field.
   insertedAt*: float64
 
 when defined(singleThread):
@@ -57,14 +69,19 @@ proc initPathExpandCache() {.inline.} =
   if pathExpandCache == nil:
     pathExpandCache = newFastMap[string]()
 
+## Public const ``StaticPathExpandCacheMax``.
 const StaticPathExpandCacheMax* = 1024
 
 ## stat without std/os path normalization (fileExists/getFileInfo each pay
 ## a full normalizePath, ~1.2 us, per call). Raw syscall; no string work.
 type RawFileStatus* = object
+  ## ``ok`` field.
   ok*: bool
+  ## ``isDir`` field.
   isDir*: bool
+  ## ``size`` field.
   size*: BiggestInt
+  ## ``mtimeEpoch`` field.
   mtimeEpoch*: float64
 
 when defined(posix):
@@ -82,6 +99,7 @@ when defined(posix):
   {.compile: "../cshim/file_status.c".}
 
 
+## Stat ``path`` once, returning a missing-status value on failure.
 proc fileStatusOrNone*(path: string): RawFileStatus =
   ## One stat(2) syscall; no path normalization, no allocations.
   when defined(posix):
@@ -442,6 +460,21 @@ proc sendFileSlow(res: Res, req: Req, filename: string, contentPath: string,
   res.set("ETag", tag)
   res.set("Last-Modified", lastMod)
 
+  if isHead and rangeHeader.len > 0 and selectedEncoding.len == 0:
+    # HEAD must never send a body, even for a valid range: answer with
+    # the range headers and an empty body.
+    let byteRange = parseByteRange(rangeHeader, int64(fileInfo.size))
+    if byteRange.ok:
+      res.status(206)
+      res.set("Content-Range", "bytes " & $byteRange.start & "-" & $byteRange.stop & "/" & $fileInfo.size)
+      res.set("Content-Length", $(byteRange.stop - byteRange.start + 1))
+      res.send("")
+      return
+    res.status(416)
+    res.set("Content-Range", "bytes */" & $fileInfo.size)
+    res.send("")
+    return
+
   if rangeHeader.len > 0 and selectedEncoding.len == 0:
     let byteRange = parseByteRange(rangeHeader, int64(fileInfo.size))
     if byteRange.ok:
@@ -470,12 +503,19 @@ proc sendFileSlow(res: Res, req: Req, filename: string, contentPath: string,
     await sendFallbackContentBounded(res, contentPath, int64(fileInfo.size))
 
 
+## Public type ``SendFileOutcome``.
 type SendFileOutcome* = object
+  ## ``done`` field.
   done*: bool
+  ## ``contentPath`` field.
   contentPath*: string
+  ## ``encoding`` field.
   encoding*: string
+  ## ``fileInfo`` field.
   fileInfo*: FileInfo
+  ## ``etag`` field.
   etag*: string
+  ## ``lastModified`` field.
   lastModified*: string
 
 proc sendFileCore(res: Res, req: Req, filePath: string, trustedRoot: string): SendFileOutcome =

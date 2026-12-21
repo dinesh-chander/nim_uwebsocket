@@ -299,7 +299,7 @@ proc buildProtocolErrorResponse(statusCode: int, body: string, closeConnection: 
 
 const
   GetRequest = "GET /api/v1/users/12345 HTTP/1.1\r\nHost: example.com\r\nAccept: application/json\r\nAccept-Encoding: gzip, deflate\r\nConnection: keep-alive\r\nUser-Agent: BenchClient/1.0\r\n\r\n"
-  PostRequest = "POST /api/v1/data HTTP/1.1\r\nHost: example.com\r\nContent-Type: application/json\r\nContent-Length: 27\r\nAccept: application/json\r\nConnection: keep-alive\r\n\r\n{\"key\":\"value\",\"count\":42}"
+  PostRequest = "POST /api/v1/data HTTP/1.1\r\nHost: example.com\r\nContent-Type: application/json\r\nContent-Length: 26\r\nAccept: application/json\r\nConnection: keep-alive\r\n\r\n{\"key\":\"value\",\"count\":42}"
 
   HeaderNameGood = "x-custom-request-id"
   HeaderNameBad = "x-custom request-id"
@@ -345,7 +345,7 @@ headerValBadBytes = toBytes(HeaderValueBad)
 echo ""
 echo "HTTP Core Benchmarks"
 echo "===================="
-echo fmt"  Platform: macOS ARM64 | Nim {NimVersion}"
+echo fmt"  Platform: {hostCPU} {hostOS} | Nim {NimVersion}"
 echo fmt"  Min duration: {MinDurationNs div 1_000_000}ms | Min iterations: {MinIterations}"
 echo ""
 

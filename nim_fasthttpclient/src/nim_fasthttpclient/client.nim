@@ -700,7 +700,14 @@ proc maybeAutoStop(client: ptr HttpClient) {.inline.} =
     when defined(macosx):
       CFRunLoopStop(CFRunLoopGetCurrent())
     else:
+      # Mirror stopLoop: close the repeating timeout timer first so it
+      # cannot keep the loop alive, then drain the pool and stop the loop.
+      if client.timeoutTimer != nil:
+        us_timer_close(client.timeoutTimer)
+        client.timeoutTimer = nil
       drainPoolForAutoStop(client)
+      if client.loop != nil:
+        us_loop_stop(client.loop)
 
 proc fireErrorCallbacks(conn: ptr PooledConnection, errMsg: string) =
   while conn.pendingCallbacks.len > 0:
@@ -1607,15 +1614,17 @@ proc onClientOpenKnown(ssl: cint, s: UsSocketPtr, isClient: cint, ip: cstring, i
 
   var alpnChecked = false
   var alpnIsH2 = false
-  when not defined(LIBUS_USE_IO_URING) and not defined(useIoUring):
-    if client.ssl != 0:
-      alpnChecked = true
-      var alpnLen: cuint = 0
-      let alpnProto = us_socket_get_alpn_protocol(client.ssl, s, addr alpnLen)
-      if alpnProto != nil and alpnLen == 2:
-        let p0 = cast[ptr UncheckedArray[char]](alpnProto)
-        if p0[0] == 'h' and p0[1] == '2':
-          alpnIsH2 = true
+  # Query ALPN whenever TLS is in use, regardless of the uSockets backend:
+  # the binding is unconditional, and the alpnChecked handling below already
+  # downgrades preferH2 or fails h2Required when no "h2" was negotiated.
+  if client.ssl != 0:
+    alpnChecked = true
+    var alpnLen: cuint = 0
+    let alpnProto = us_socket_get_alpn_protocol(client.ssl, s, addr alpnLen)
+    if alpnProto != nil and alpnLen == 2:
+      let p0 = cast[ptr UncheckedArray[char]](alpnProto)
+      if p0[0] == 'h' and p0[1] == '2':
+        alpnIsH2 = true
 
   if cd.wsConn != nil:
     if alpnIsH2:
@@ -3660,10 +3669,25 @@ proc cleanupIdleConnections*(client: var HttpClient) =
   for conn in evicted:
     firePoolEvict(client.hooks, conn.host, conn.port, "idle timeout")
     fireConnectionClose(client.hooks, conn.host, conn.port, "idle timeout")
+    # Complete pending callbacks first: pool.cleanup now evicts closed
+    # connections even with pending work, and popping them here prevents
+    # the socket close handler from firing them a second time.
+    fireErrorCallbacks(conn, "idle timeout")
     if conn.socket != nil:
       discard us_socket_close(client.ssl, conn.socket, 0, nil)
     else:
-      fireErrorCallbacks(conn, "idle timeout")
+      # No socket close handler will run: complete mirrored H2 stream
+      # callbacks too, then destroy the connection.
+      for stream in conn.h2Streams.values:
+        if stream.callback != nil:
+          let resp = HttpResponse(statusCode: 0, statusText: "connection error")
+          try:
+            stream.callback(resp, "idle timeout")
+          except CatchableError:
+            discard
+          except Defect:
+            discard
+      conn.h2Streams.clear()
       `=destroy`(conn[])
       dealloc(conn)
 

@@ -1120,9 +1120,8 @@ proc send*(res: Response, body: sink string = "") =
     let ct = if res.headersInited: res.headers.getOrDefault(HeaderContentType, MimeTextUtf8) else: MimeTextUtf8
     outputBody = res.maybeCompressBody(body, ct)
   let representationLength = res.headRepresentationLength(outputBody.len)
-  var validatorBody = outputBody
-  if noBody and res.requestMethodKind == hmHead:
-    validatorBody = body
+  # ETag is computed over the uncompressed representation.
+  var validatorBody = body
   res.applyEtagPolicy(validatorBody, outputBody, noBody)
   if noBody:
     outputBody = ""
@@ -1373,9 +1372,8 @@ proc jsonRaw*(res: Response, jsonStr: sink string) {.inline.} =
   if not noBody:
     body = res.maybeCompressBody(jsonStr, MimeJsonUtf8)
   let representationLength = res.headRepresentationLength(body.len)
-  var validatorBody = body
-  if noBody and res.requestMethodKind == hmHead:
-    validatorBody = jsonStr
+  # ETag is computed over the uncompressed representation.
+  var validatorBody = jsonStr
   res.applyEtagPolicy(validatorBody, body, noBody)
   if noBody:
     body.setLen(0)
@@ -1480,9 +1478,8 @@ proc json*[T](res: Response, data: T, sizeHint: int = 128) {.inline.} =
     if not noBody:
       body = res.maybeCompressBody(jsonStr, MimeJsonUtf8)
     let representationLength = res.headRepresentationLength(body.len)
-    var validatorBody = body
-    if noBody and res.requestMethodKind == hmHead:
-      validatorBody = jsonStr
+    # ETag is computed over the uncompressed representation.
+    var validatorBody = jsonStr
     res.applyEtagPolicy(validatorBody, body, noBody)
     if noBody:
       body.setLen(0)
@@ -1687,7 +1684,8 @@ type
     headerClose: string
     body: string
     valid: bool
-    pairsHash: uint64
+    ## Pairs hash the cached render was produced from.
+    pairsHash*: uint64
 
   ## Compiled view template holding its source, render plan, and cached render state.
   CompiledTemplate* = ref object
@@ -1695,7 +1693,8 @@ type
     plan: TemplatePlan
     ## Cached rendered HTML body for the repeat-send fast path.
     cachedRender*: string
-    cachedResponse: CachedHttpResponse
+    ## Cached wire response for the repeat-send fast path, keyed by pairs hash.
+    cachedResponse*: CachedHttpResponse
 
   ## Closure that resolves a template key to a value, returning whether one was found.
   RenderValueLookup* = proc(key: string, value: var string): bool {.closure.}
@@ -2386,7 +2385,15 @@ proc sendCachedHtmlResponse(res: Response, cached: var CachedHttpResponse) {.inl
   res.finished = true
   let shouldClose = res.native.connectionCloseEnabled()
   let header = if shouldClose: cached.headerClose else: cached.headerKeepAlive
-  res.native.sendPreparedResponse(header, cached.body, shouldClose)
+  # Cached headers predate this response and carry no Date; rebuild the
+  # header block with a fresh Date line before the blank line.
+  res.headerBuf.setLen(0)
+  res.headerBuf.add(header)
+  if res.headerBuf.len >= 2:
+    res.headerBuf.setLen(res.headerBuf.len - 2)
+  res.headerBuf.add(getDateHeaderLine())
+  res.headerBuf.add("\r\n")
+  res.native.sendPreparedResponse(res.headerBuf, cached.body, shouldClose)
   res.native.markBodySent()
 
 ## Terminal writer: send ``body`` as text/html and finalize the response; later writes are dropped.
@@ -2404,9 +2411,8 @@ proc sendHtmlBody*(res: Response, body: sink string) {.inline.} =
   if not noBody:
     outputBody = res.maybeCompressBody(body, MimeHtmlUtf8)
   let representationLength = res.headRepresentationLength(outputBody.len)
-  var validatorBody = outputBody
-  if noBody and res.requestMethodKind == hmHead:
-    validatorBody = body
+  # ETag is computed over the uncompressed representation.
+  var validatorBody = body
   res.applyEtagPolicy(validatorBody, outputBody, noBody)
   if noBody:
     outputBody.setLen(0)
@@ -2575,19 +2581,26 @@ proc renderTemplatePlanWithPairsToSend(
   addRenderFragment(plan.parts[^1], totalBodyBytes)
   res.sendHtmlFragments(renderFragments, totalBodyBytes)
 
+## Hash (key, value) ``pairs`` for cached-render reuse checks.
+proc templatePairsHash*(pairs: openArray[(string, string)]): uint64 {.inline.} =
+  stableHash64(packTemplatePairs(pairs))
+
 ## Render view ``viewName`` with (key, value) ``pairs`` and send the HTML response; finalizes the response.
 proc render*(res: Response, viewName: string, pairs: openArray[(string, string)]) =
   if res.app != nil and res.app.embeddedViewPlans != nil:
     var p: pointer
     if res.app.embeddedViewPlans.tryGet(viewName, p):
       let compiled = cast[CompiledTemplate](p)
-      if compiled.cachedRender.len > 0:
+      if compiled.cachedRender.len > 0 and
+         (pairs.len == 0 or compiled.cachedResponse.pairsHash == templatePairsHash(pairs)):
         if compiled.cachedResponse.valid:
           res.sendCachedHtmlResponse(compiled.cachedResponse)
         else:
           res.sendHtmlBodyAndCache(compiled.cachedRender, compiled.cachedResponse)
-          compiled.cachedResponse.pairsHash = 0
+          compiled.cachedResponse.pairsHash = templatePairsHash(pairs)
         return
+      # Non-empty pairs that do not match the pre-rendered cache must be
+      # rendered from the plan; serving cachedRender would ignore them.
       renderTemplatePlanWithPairsToSend(res, compiled.plan, compiled.source, pairs)
       return
 
@@ -2618,13 +2631,15 @@ proc renderOffloadSeq(
     var p: pointer
     if res.app.embeddedViewPlans.tryGet(viewName, p):
       let compiled = cast[CompiledTemplate](p)
-      if compiled.cachedRender.len > 0:
+      if compiled.cachedRender.len > 0 and
+         compiled.cachedResponse.pairsHash == templatePairsHash(pairs):
         if compiled.cachedResponse.valid:
           res.sendCachedHtmlResponse(compiled.cachedResponse)
         else:
           res.sendHtmlBodyAndCache(compiled.cachedRender, compiled.cachedResponse)
-          compiled.cachedResponse.pairsHash = 0
         return
+      # Pairs differ from the pre-rendered cache: render off-thread instead
+      # of serving cachedRender, which would ignore them.
       let contentSnapshot = copyOwnedString(compiled.source)
       let packedPairs = packTemplatePairs(pairs)
       let body = await runOffload(renderTemplateOffThread(contentSnapshot, packedPairs))
@@ -3166,9 +3181,8 @@ proc text*(res: Response, content: sink string) {.inline.} =
   if not noBody:
     body = res.maybeCompressBody(content, MimeTextUtf8)
   let representationLength = res.headRepresentationLength(body.len)
-  var validatorBody = body
-  if noBody and res.requestMethodKind == hmHead:
-    validatorBody = content
+  # ETag is computed over the uncompressed representation.
+  var validatorBody = content
   res.applyEtagPolicy(validatorBody, body, noBody)
   if noBody:
     body.setLen(0)

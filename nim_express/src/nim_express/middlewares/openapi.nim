@@ -5,17 +5,20 @@ import std/[asyncdispatch, strutils, json, tables]
 import common
 
 type
+  ## ``OpenApiContact`` type used by the middleware.
   OpenApiContact* = object
     name*: string
     url*: string
     email*: string
 
+  ## ``OpenApiInfo`` type used by the middleware.
   OpenApiInfo* = object
     title*: string
     version*: string
     description*: string
     contact*: OpenApiContact
 
+  ## ``RouteDoc`` type used by the middleware.
   RouteDoc* = object
     summary*: string
     description*: string
@@ -28,6 +31,7 @@ type
     responseContentType*: string
     parameters*: seq[OpenApiParam]
 
+  ## ``OpenApiParam`` type used by the middleware.
   OpenApiParam* = object
     name*: string
     location*: string
@@ -35,12 +39,14 @@ type
     required*: bool
     schema*: string
 
+  ## Configuration options for the open api middleware.
   OpenApiOptions* = object
     info*: OpenApiInfo
     specPath*: string
     uiPath*: string
     servers*: seq[string]
 
+  ## Mutable state for the ``OpenApiRegistry`` middleware.
   OpenApiRegistry* = ref object
     docs: Table[string, RouteDoc]
     routes: seq[tuple[httpMethod: string, pattern: string]]

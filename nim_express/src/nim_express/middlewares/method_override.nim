@@ -6,11 +6,13 @@ import common
 import ../app
 
 type
+  ## Enumeration of ``MethodOverrideSource`` values.
   MethodOverrideSource* = enum
     mosHeader
     mosQuery
     mosForm
 
+  ## Closure type ``MethodOverrideAuditHook``.
   MethodOverrideAuditHook* = proc(
     req: Req,
     originalMethod: HttpMethod,
@@ -19,6 +21,7 @@ type
     rawToken: string
   ) {.closure.}
 
+  ## Configuration options for the method override middleware.
   MethodOverrideOptions* = object
     sources*: seq[MethodOverrideSource]
     headerName*: string
@@ -32,12 +35,14 @@ type
     maxFormBytes*: int
     auditHook*: MethodOverrideAuditHook
 
+  ## Enumeration of ``MethodOverrideResolveKind`` values.
   MethodOverrideResolveKind* = enum
     morkNone
     morkInvalidToken
     morkDisallowedTarget
     morkResolved
 
+  ## ``MethodOverrideResolveResult`` type used by the middleware.
   MethodOverrideResolveResult* = object
     kind*: MethodOverrideResolveKind
     methodKind*: HttpMethod
@@ -45,6 +50,7 @@ type
     rawToken*: string ## cleaned+uppercased token, not the raw user input
 
 const
+  ## ``DefaultMethodOverrideMaxFormBytes`` type used by the middleware.
   DefaultMethodOverrideMaxFormBytes* = 16 * 1024
 
 ## Returns a `MethodOverrideOptions` with the standard header, query, and form

@@ -153,6 +153,21 @@ type
     rcrDisconnect
     rcrShutdown
 
+  ## Outcome class of a JSON body parse attempt.
+  JsonBodyStatus* = enum
+    jbsOk
+    jbsEmpty
+    jbsNotJson
+    jbsTooLarge
+    jbsInvalid
+
+  ## Result of parsing a request JSON body, distinguishing error classes.
+  JsonBodyResult* = object
+    ## Parse outcome class.
+    status*: JsonBodyStatus
+    ## Parsed body when ``status`` is ``jbsOk``, otherwise nil.
+    body*: JsonNode
+
   # Request wrapper with Express.js-like API
   ## Express.js-like request wrapper around a native uSockets request.
   Request* = ref object
@@ -180,6 +195,7 @@ type
     bodyBound: bool
     bodyReadFailed: bool
     jsonParsed: bool
+    jsonBodyStatus: JsonBodyStatus
     cookiesParsed: bool
     ## Whether proxy headers are trusted.
     trustProxyEnabled*: bool
@@ -1089,6 +1105,7 @@ proc newRequest*(native: HttpRequest): Request =
   # Tables remain zero-initialized and allocate only on first write.
   # Keep tables lazily zero-initialized on the hot path.
   result.jsonParsed = false
+  result.jsonBodyStatus = jbsEmpty
   result.cookiesParsed = false
   result.trustProxyEnabled = false
   result.lifecycleState = rlsActive
@@ -1351,23 +1368,38 @@ proc rawBody*(req: Request): lent string {.inline.} =
 proc cacheJsonBody*(req: Request, node: JsonNode) {.inline.} =
   req.jsonBody = node
   req.jsonParsed = true
+  req.jsonBodyStatus = jbsOk
 
-## Parse and cache the JSON body, respecting a max size.
-proc getJsonBody*(req: Request, maxBytes: int = DefaultMaxJsonBodyBytes): JsonNode =
+## Parse and cache the JSON body, distinguishing empty, non-JSON,
+## oversize, and invalid outcomes in the returned ``JsonBodyResult``.
+proc getJsonBodyResult*(req: Request, maxBytes: int = DefaultMaxJsonBodyBytes): JsonBodyResult =
   if not req.jsonParsed:
     req.jsonParsed = true
     req.bindHeaders()
     req.bindBody()
+    req.jsonBody = nil
+    req.jsonBodyStatus = jbsEmpty
     let contentType = req.headers.getOrDefault("content-type", "")
-    if isJsonContentType(contentType) and req.body.len > 0:
-      if maxBytes > 0 and req.body.len > maxBytes:
+    if not isJsonContentType(contentType):
+      req.jsonBodyStatus = jbsNotJson
+    elif req.body.len == 0:
+      req.jsonBodyStatus = jbsEmpty
+    elif maxBytes > 0 and req.body.len > maxBytes:
+      req.jsonBodyStatus = jbsTooLarge
+    else:
+      try:
+        req.jsonBody = parseJson(req.body)
+        req.jsonBodyStatus = jbsOk
+      except CatchableError:
         req.jsonBody = nil
-      else:
-        try:
-          req.jsonBody = parseJson(req.body)
-        except CatchableError:
-          req.jsonBody = nil
-  return req.jsonBody
+        req.jsonBodyStatus = jbsInvalid
+  result.status = req.jsonBodyStatus
+  result.body = if req.jsonBodyStatus == jbsOk: req.jsonBody else: nil
+
+## Parse and cache the JSON body, respecting a max size; returns nil for
+## any non-ok outcome (see ``getJsonBodyResult`` for the error class).
+proc getJsonBody*(req: Request, maxBytes: int = DefaultMaxJsonBodyBytes): JsonNode =
+  req.getJsonBodyResult(maxBytes).body
 
 ## Deserialize the request body directly into type `T`.
 proc parseBody*[T](req: Request): T =
@@ -1694,6 +1726,7 @@ proc resetRequestForReuse(
   req.queryBound = false
   req.bodyBound = false
   req.jsonParsed = false
+  req.jsonBodyStatus = jbsEmpty
   req.cookiesParsed = false
   req.trustProxyEnabled = false
   req.trustedProxyHopCount = 0'i16
@@ -1775,6 +1808,7 @@ proc releaseRequest*(req: Request) =
   req.queryBound = false
   req.bodyBound = false
   req.jsonParsed = false
+  req.jsonBodyStatus = jbsEmpty
   req.cookiesParsed = false
   req.trustProxyEnabled = false
   req.trustedProxyHopCount = 0'i16
@@ -1796,9 +1830,8 @@ proc releaseRequest*(req: Request) =
 
 proc resetResponseForReuse(res: Response, native: HttpResponse, app: ExpressApp, viewsDir: string, viewExt: string) {.inline.} =
   res.bumpResponseLifecycleToken()
-  if res.headersInited:
-    if res.headers.len > 0:
-      res.headers.clear()
+  if res.headers.len > 0:
+    res.headers.clear()
   if res.setCookies.len > 0:
     res.setCookies.setLen(0)
   if res.locals.len > 0:
@@ -1868,6 +1901,10 @@ proc releaseResponse*(res: Response) =
   res.request = nil
   res.app = nil
   res.finished = false
+  # Clear headers here, not only via resetResponseForReuse: that path
+  # skips clearing when headersInited is false, which this reset sets.
+  if res.headers.len > 0:
+    res.headers.clear()
   res.headersInited = false
   res.requestMethodKind = hmGet
   res.statusCode = 200

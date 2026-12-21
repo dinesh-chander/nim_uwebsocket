@@ -4,12 +4,16 @@ import std/[asyncdispatch, times, strutils]
 import common
 
 const
+  ## ``DefaultSkipPaths`` type used by the middleware.
   DefaultSkipPaths* = ["/health", "/healthz", "/ready", "/readyz", "/livez"]
+  ## ``MaxErrorTraceLen`` type used by the middleware.
   MaxErrorTraceLen* = 2048
 
 type
+  ## Closure type ``JsonLogSink``.
   JsonLogSink* = proc(line: string) {.closure.}
 
+  ## Enumeration of ``JsonLogField`` values.
   JsonLogField* = enum
     jlfTimestamp
     jlfMethod
@@ -23,6 +27,7 @@ type
     jlfContentLength
     jlfError
 
+  ## Configuration options for the json logger middleware.
   JsonLoggerOptions* = object
     sink*: JsonLogSink
     includeFields*: set[JsonLogField]

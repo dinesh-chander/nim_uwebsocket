@@ -67,13 +67,13 @@ proc newTodoController*(client: AsyncTodoClient): TodoController =
     )
   )
 
-proc parseTodoId(req: Request): tuple[ok: bool, value: int, err: string] =
+proc parseTodoId(req: Request): tuple[ok: bool, value: int64, err: string] =
   try:
-    result.value = parseInt(req.param("id"))
-    if result.value <= 0:
+    result.value = int64(parseInt(req.param("id")))
+    if result.value > 0:
+      result.ok = true
+    else:
       result.err = "id must be a positive integer"
-      return
-    result.ok = true
   except ValueError:
     result.err = "invalid todo id"
 
@@ -158,7 +158,7 @@ proc renderTodoListFragmentOffThread(dbPath: string, maxItems: int): string {.gc
 
   let remaining = streamTodosFragmentBlocking(
     client,
-    proc(id: int, titlePtr: pointer, titleLen: int, completed: bool): bool =
+    proc(id: int64, titlePtr: pointer, titleLen: int, completed: bool): bool =
       if rowCount >= maxItems:
         overLimit = true
         return false
@@ -201,7 +201,7 @@ proc renderTodoListFragmentWindowOffThread(
     client,
     offset,
     limit,
-    proc(id: int, titlePtr: pointer, titleLen: int, completed: bool): bool =
+    proc(id: int64, titlePtr: pointer, titleLen: int, completed: bool): bool =
       content.appendTodoItemPlannedFast(itemPlan, itemTemplate, id, titlePtr, titleLen, completed)
       true
   )

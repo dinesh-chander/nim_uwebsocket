@@ -54,6 +54,15 @@ type
     streamId*: uint32
     payload*: string
 
+  ## Zero-copy view of one HTTP/2 frame, valid only while the input buffer is unchanged
+  H2FrameView* = object
+    length*: uint32
+    frameType*: H2FrameType
+    flags*: uint8
+    streamId*: uint32
+    payloadPtr*: ptr UncheckedArray[byte]
+    payloadLen*: int
+
   H2Settings* = object
     headerTableSize*: uint32
     enablePush*: bool
@@ -165,7 +174,7 @@ proc parseH2Frame*(data: openArray[byte], pos: var int): Option[H2Frame] =
 
   var payload = ""
   if length > 0:
-    payload = newString(int(length))
+    payload = newStringUninit(int(length))
     copyMem(addr payload[0], unsafeAddr data[pos + H2FrameHeaderSize], int(length))
 
   pos += totalSize
@@ -175,6 +184,39 @@ proc parseH2Frame*(data: openArray[byte], pos: var int): Option[H2Frame] =
     flags: flags,
     streamId: streamId,
     payload: payload,
+  ))
+
+## Parses one HTTP/2 frame as a zero-copy view into data, returning none when incomplete.
+## The returned view aliases data and must be consumed before data is mutated or freed.
+proc parseH2FrameView*(data: openArray[byte], pos: var int): Option[H2FrameView] =
+  let available = data.len - pos
+  if available < H2FrameHeaderSize:
+    return none(H2FrameView)
+  let length = readU24BE(data, pos)
+  let frameTypeByte = data[pos + 3]
+  let flags = data[pos + 4]
+  let streamId = readU32BE(data, pos + 5) and 0x7FFFFFFF'u32
+  if length > 16777215'u32:
+    return none(H2FrameView)
+  let totalSize = H2FrameHeaderSize + int(length)
+  if available < totalSize:
+    return none(H2FrameView)
+  if frameTypeByte > 9:
+    pos += totalSize
+    return none(H2FrameView)
+  let payloadPtr =
+    if length > 0:
+      cast[ptr UncheckedArray[byte]](unsafeAddr data[pos + H2FrameHeaderSize])
+    else:
+      nil
+  pos += totalSize
+  result = some(H2FrameView(
+    length: length,
+    frameType: H2FrameType(frameTypeByte),
+    flags: flags,
+    streamId: streamId,
+    payloadPtr: payloadPtr,
+    payloadLen: int(length),
   ))
 
 ## Serializes a parsed HTTP/2 frame, header and payload, into buf.

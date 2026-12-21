@@ -1420,6 +1420,35 @@ proc main() =
     removeFileIfExists(logFile1)
     removeFileIfExists(logFile2)
 
+  test "withDefaultLogger runs under the publication lock and is a no-op when unset":
+    closeDefaultLogger()
+    var called = 0
+    withDefaultLogger(proc(logger: AsyncLogger) {.gcsafe.} = inc called)
+    check called == 0, "withDefaultLogger without a default logger must not call back"
+    let logFile = tmpDir & "/with_default.log"
+    removeFileIfExists(logFile)
+    var cfg = defaultConfig()
+    cfg.output = loFile
+    cfg.filePath = logFile
+    initDefaultLogger(cfg)
+    withDefaultLogger(proc(logger: AsyncLogger) {.gcsafe.} =
+      inc called
+      logger.info("via withDefaultLogger"))
+    check called == 1, "withDefaultLogger must call back once when installed"
+    flushDefaultLogger()
+    closeDefaultLogger()
+    check readFileContent(logFile).contains("via withDefaultLogger"),
+      "withDefaultLogger callback must log through the default logger"
+    removeFileIfExists(logFile)
+
+  test "unopenable log file falls back to stderr and reports fileOpenFailed":
+    var cfg = defaultConfig()
+    cfg.output = loFile
+    cfg.filePath = tmpDir & "/no-such-dir/sub/log.log"
+    let logger = newAsyncLogger(cfg)
+    check logger.fileOpenFailed(), "unopenable file must set fileOpenFailed"
+    logger.close()
+
   test "writeErrorCount returns 0 for nil logger":
     var logger: AsyncLogger = nil
     check logger.writeErrorCount() == 0, "nil logger writeErrorCount should be 0"

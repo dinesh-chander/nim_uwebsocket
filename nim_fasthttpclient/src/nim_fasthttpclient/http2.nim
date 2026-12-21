@@ -183,7 +183,9 @@ proc sendWindowUpdate*(conn: var H2ClientConnection, streamId: uint32, increment
     serializeWindowUpdate(streamId, increment, buf)
     conn.streams[streamId].recvWindow += int32(increment)
   else:
-    serializeWindowUpdate(streamId, increment, buf)
+    # Unknown stream id: never emit a WINDOW_UPDATE for a stream that
+    # does not exist (the peer would treat it as a protocol error).
+    return
 
 ## Moves the connection to the GOAWAY state and emits a GOAWAY frame with the given error code.
 proc sendGoaway*(conn: var H2ClientConnection, errorCode: uint32, buf: var string) =

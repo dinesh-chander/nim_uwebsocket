@@ -2,9 +2,11 @@
 
 import std/[asyncdispatch, asyncfile, httpclient]
 
+## Default timeout in milliseconds for outbound async I/O.
 const DefaultOutboundTimeoutMs* = 10_000
 
 type
+  ## ``IoTimeoutError`` type used by the middleware.
   IoTimeoutError* = object of CatchableError
 
 ## Read the whole file at ``path`` and return its contents.

@@ -109,8 +109,10 @@ proc resolveWindowedItemsRange*(
     result.error = spec.error
     return
 
-  let requestedItems = spec.finish - spec.start + 1
-  if maxWindowItems > 0 and requestedItems > maxWindowItems:
+  # Compare spans without `+ 1`: finish >= start, so finish - start cannot
+  # overflow, whereas finish - start + 1 wraps when finish == high(int).
+  # span > maxWindowItems  <=>  finish - start >= maxWindowItems.
+  if maxWindowItems > 0 and spec.finish - spec.start >= maxWindowItems:
     result.statusCode = 400
     result.error = "requested window too large; max span is " & $maxWindowItems & " items"
     return
