@@ -4,17 +4,23 @@ import std/[asyncdispatch, strutils, sysrand, times, tables]
 import common
 
 type
+  ## ``SessionData`` type used by the middleware.
   SessionData* = FastMap[string]
 
+  ## Closure type ``SessionStoreLoadProc``.
   SessionStoreLoadProc* = proc(sessionId: string): tuple[found: bool, data: SessionData]
+  ## Closure type ``SessionStoreSaveProc``.
   SessionStoreSaveProc* = proc(sessionId: string, data: SessionData, ttlSeconds: int)
+  ## Closure type ``SessionStoreDeleteProc``.
   SessionStoreDeleteProc* = proc(sessionId: string)
 
+  ## Mutable state for the ``SessionStore`` middleware.
   SessionStore* = object
     load*: SessionStoreLoadProc
     save*: SessionStoreSaveProc
     delete*: SessionStoreDeleteProc
 
+  ## Configuration options for the session middleware.
   SessionOptions* = object
     cookieName*: string
     ttlSeconds*: int
@@ -33,14 +39,21 @@ type
 
 const
   SessionPrefix = "session_"
+  ## ``SessionIdLocal`` type used by the middleware.
   SessionIdLocal* = "_session_id"
+  ## ``SessionDestroyLocal`` type used by the middleware.
   SessionDestroyLocal* = "_session_destroy"
   SessionMaxValueLenLocal = "_session_max_value_len"
   SessionMaxSizeLocal = "_session_max_session_size"
+  ## ``MaxInMemorySessions`` type used by the middleware.
   MaxInMemorySessions* = 100_000
+  ## ``SessionCreationRateLimit`` type used by the middleware.
   SessionCreationRateLimit* = 10
+  ## ``SessionCreationRateWindowSeconds`` type used by the middleware.
   SessionCreationRateWindowSeconds* = 60
+  ## ``DefaultMaxSessionValueLen`` type used by the middleware.
   DefaultMaxSessionValueLen* = 4096
+  ## ``DefaultMaxSessionSize`` type used by the middleware.
   DefaultMaxSessionSize* = 65_536
 
 type
@@ -372,9 +385,16 @@ proc session*(
       except CatchableError:
         loaded = (false, nil)
       if loaded.found and loaded.data != nil:
+        # Untrusted store data: validate keys, per-value cap, and the
+        # total loaded size before trusting anything into req.locals.
+        var loadedBytes = 0
         for key, value in loaded.data:
-          if value.len > opts.maxValueLen:
+          if not key.isSafeSessionKey() or value.len > opts.maxValueLen:
             continue
+          if opts.maxSessionSize > 0 and
+             loadedBytes + key.len + value.len > opts.maxSessionSize:
+            break
+          loadedBytes += key.len + value.len
           req.locals[SessionPrefix & key] = value
       elif not created:
         let clientIp = if req.native != nil: req.native.remoteIp else: ""

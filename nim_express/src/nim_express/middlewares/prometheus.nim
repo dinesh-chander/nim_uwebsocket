@@ -2,22 +2,27 @@ import std/[asyncdispatch, tables, times, strutils, locks, math, atomics]
 import common
 
 const
+  ## ``MaxRouteCardinality`` type used by the middleware.
   MaxRouteCardinality* = 2048
   MaxLabelLength = 128
+  ## ``DefaultBuckets`` type used by the middleware.
   DefaultBuckets* = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]
   OverflowRouteKey = "OVERFLOW|__cardinality_overflow__"
 
 type
+  ## ``MetricsBucket`` type used by the middleware.
   MetricsBucket* = object
     le*: float64
     count*: int64
 
+  ## ``RouteMetrics`` type used by the middleware.
   RouteMetrics* = object
     requestCount*: int64
     statusCounts*: array[6, int64]
     buckets*: seq[MetricsBucket]
     totalDuration*: float64
 
+  ## Mutable state for the ``PrometheusRegistry`` middleware.
   PrometheusRegistry* = ref object
     routes*: Table[string, RouteMetrics]
     inFlight*: Atomic[int64]
@@ -25,6 +30,7 @@ type
     maxRoutes*: int
     droppedRoutes*: int64
 
+  ## Configuration options for the prometheus middleware.
   PrometheusOptions* = object
     metricsPath*: string
     includeMethod*: bool
@@ -177,7 +183,13 @@ proc renderMetrics*(registry: PrometheusRegistry): string =
   try:
     snapshot = newSeqOfCap[tuple[key: string, metrics: RouteMetrics]](registry.routes.len)
     for key, metrics in registry.routes:
-      snapshot.add((key: key, metrics: metrics))
+      # Deep-copy buckets: a shallow struct copy shares the seq, so
+      # recordRequest mutating it after unlock would race the render.
+      var copied = metrics
+      copied.buckets = newSeq[MetricsBucket](metrics.buckets.len)
+      for i in 0..<metrics.buckets.len:
+        copied.buckets[i] = metrics.buckets[i]
+      snapshot.add((key: key, metrics: copied))
     snapshotInFlight = registry.inFlight.load()
     snapshotDroppedRoutes = registry.droppedRoutes
   finally:

@@ -352,12 +352,8 @@ suite "nim_utils fast_map surface stress":
       check m.put(k65535, "max")
       check m.get(k65535) == "max"
       var k65536 = newString(65536)
-      var tooBig = false
-      try:
-        discard m.put(k65536, "toobig")
-      except ValueError:
-        tooBig = true
-      check tooBig
+      # Oversized keys report false from the bool API instead of raising.
+      check not m.put(k65536, "toobig")
       check m.len == 2
       var huge = fast_map.FastStringView(data: nil, len: high(int) - 4096)
       check not m.putView(huge, fast_map.toFastStringView("nope"))

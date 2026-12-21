@@ -16,10 +16,12 @@ import common
 const
   CleanupInterval = 256
   MaxRateLimitKeyLen = 128
+  ## ``DefaultMaxRateLimitTrackedKeys`` type used by the middleware.
   DefaultMaxRateLimitTrackedKeys* = 8192
   MaxRateLimitWindowMs = int64(2_592_000_000)
 
 type
+  ## Enumeration of ``RateLimitPreset`` values.
   RateLimitPreset* = enum
     rlpApiDefault
     rlpAuthStrict

@@ -9,31 +9,43 @@ import common
 import nim_utils/nim_fastjson/direct_engine
 
 const
+  ## ``DefaultJsonLimitBytes`` type used by the middleware.
   DefaultJsonLimitBytes* = 1024 * 1024
+  ## ``DefaultTextLimitBytes`` type used by the middleware.
   DefaultTextLimitBytes* = 1024 * 1024
+  ## ``DefaultRawLimitBytes`` type used by the middleware.
   DefaultRawLimitBytes* = 1024 * 1024
+  ## ``DefaultUrlEncodedLimitBytes`` type used by the middleware.
   DefaultUrlEncodedLimitBytes* = 512 * 1024
+  ## ``DefaultUrlEncodedMaxPairs`` type used by the middleware.
   DefaultUrlEncodedMaxPairs* = 256
+  ## ``DefaultUrlEncodedMaxKeyBytes`` type used by the middleware.
   DefaultUrlEncodedMaxKeyBytes* = 1024
+  ## ``DefaultUrlEncodedMaxValueBytes`` type used by the middleware.
   DefaultUrlEncodedMaxValueBytes* = 8192
+  ## ``DefaultXmlLimitBytes`` type used by the middleware.
   DefaultXmlLimitBytes* = 1024 * 1024
 
 type
+  ## Configuration options for the json parser middleware.
   JsonParserOptions* = object
     limitBytes*: int
     strict*: bool
     allowEmpty*: bool
     acceptedMimeTypes*: seq[string]
 
+  ## Configuration options for the text parser middleware.
   TextParserOptions* = object
     limitBytes*: int
     acceptedMimeTypes*: seq[string]
     requireUtf8*: bool
 
+  ## Configuration options for the raw parser middleware.
   RawParserOptions* = object
     limitBytes*: int
     acceptedMimeTypes*: seq[string]
 
+  ## Configuration options for the url encoded parser middleware.
   UrlEncodedParserOptions* = object
     limitBytes*: int
     maxPairs*: int
@@ -41,6 +53,7 @@ type
     maxValueBytes*: int
     plusAsSpace*: bool
 
+  ## Configuration options for the xml parser middleware.
   XmlParserOptions* = object
     limitBytes*: int
     acceptedMimeTypes*: seq[string]

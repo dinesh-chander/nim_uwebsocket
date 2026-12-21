@@ -12,6 +12,7 @@ import std/[asyncdispatch, times]
 import common
 
 type
+  ## Enumeration of ``TimeoutPreset`` values.
   TimeoutPreset* = enum
     tpApiStrict
     tpApiDefault

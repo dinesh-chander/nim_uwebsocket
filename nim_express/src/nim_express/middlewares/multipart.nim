@@ -4,6 +4,7 @@ import std/[asyncdispatch, os, strutils, sysrand, tables]
 import common
 
 type
+  ## Configuration options for the multipart middleware.
   MultipartOptions* = object
     maxBodyBytes*: int
     maxFields*: int

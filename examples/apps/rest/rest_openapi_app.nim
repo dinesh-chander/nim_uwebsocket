@@ -118,6 +118,29 @@ proc main*() =
       rows[i] = toJson(todo)
     res.json(%*{"items": rows, "count": rows.len})
 
+  app.getAsync("/api/todos/search") do (req: Request, res: Response) {.async.}:
+    req.onAbort(proc(reason: RequestCancelReason) =
+      echo "[rest_openapi_app] search aborted: ", $reason
+    )
+    let query = req.queryParam("q", "").toLowerAscii()
+    for _ in 0 ..< 20:
+      if req.aborted():
+        return
+      await sleepAsync(20)
+
+    var rows: seq[JsonNode] = @[]
+    for todo in todos:
+      if query.len == 0 or query in todo.title.toLowerAscii():
+        rows.add(toJson(todo))
+    if req.aborted():
+      return
+    res.json(%*{
+      "query": query,
+      "count": rows.len,
+      "timeoutRemainingMs": requestTimeoutRemainingMs(req),
+      "items": rows
+    })
+
   app.getAsync("/api/todos/:id") do (req: Request, res: Response) {.async.}:
     let idRes = parseParamInt(req, "id")
     if not idRes.ok:
@@ -151,29 +174,6 @@ proc main*() =
     let removed = todos[idx]
     todos.delete(idx)
     res.json(%*{"deleted": toJson(removed)})
-
-  app.getAsync("/api/todos/search") do (req: Request, res: Response) {.async.}:
-    req.onAbort(proc(reason: RequestCancelReason) =
-      echo "[rest_openapi_app] search aborted: ", $reason
-    )
-    let query = req.queryParam("q", "").toLowerAscii()
-    for _ in 0 ..< 20:
-      if req.aborted():
-        return
-      await sleepAsync(20)
-
-    var rows: seq[JsonNode] = @[]
-    for todo in todos:
-      if query.len == 0 or query in todo.title.toLowerAscii():
-        rows.add(toJson(todo))
-    if req.aborted():
-      return
-    res.json(%*{
-      "query": query,
-      "count": rows.len,
-      "timeoutRemainingMs": requestTimeoutRemainingMs(req),
-      "items": rows
-    })
 
   app.listen(port) do (ok: bool):
     if ok:

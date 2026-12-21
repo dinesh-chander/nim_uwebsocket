@@ -313,6 +313,10 @@ bench-smoke: deps
 		$(NIM_EXTRA_FLAGS) \
 		--path:nim_utils/src --path:nim_usockets/src --path:vendor/nimsimd/src \
 		-o:$(BENCH_SMOKE_DIR)/bench_websocket benchmark/bench_websocket.nim
+	$(NIM) c --compileOnly -d:release -d:nimUwebsocketsTest --nimcache:$(BENCH_SMOKE_DIR)/http_core \
+		$(NIM_EXTRA_FLAGS) \
+		--path:nim_utils/src --path:nim_usockets/src --path:vendor/nimsimd/src \
+		-o:$(BENCH_SMOKE_DIR)/bench_http_core benchmark/bench_http_core.nim
 	$(NIM) c --compileOnly -d:release --nimcache:$(BENCH_SMOKE_DIR)/fasthttpclient \
 		$(NIM_EXTRA_FLAGS) \
 		--path:nim_utils/src --path:nim_usockets/src --path:nim_fasthttpclient/src \
@@ -404,6 +408,9 @@ production-check: verify bench-smoke
 # Pre-merge gate that mirrors .github/workflows/ci.yml. GitHub Actions cannot run
 # jobs for this account (every job, including a two-line ping probe, fails before
 # its first step), so run this locally instead. See scripts/ci_local.sh.
+ws-permessage-deflate-fixture:
+	bash scripts/build_ws_permessage_deflate_fixture.sh
+
 ci:
 	@./scripts/ci_local.sh
 

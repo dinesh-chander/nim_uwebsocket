@@ -97,11 +97,16 @@ proc ptrHashFind(key: uint): int32 {.inline.} =
 
 proc ptrHashInsert(key: uint, slotIdx: int32) {.inline.} =
   var i = ptrHashProbe(key)
+  var probes = 0
   while ptrHash[i].occupied:
     if ptrHash[i].key == key:
       ptrHash[i].slotIdx = slotIdx
       return
     i = (i + 1) and HashMask
+    inc probes
+    if probes > HashMask:
+      # Table full: drop the insert instead of spinning forever.
+      return
   ptrHash[i] = PtrHashEntry(key: key, slotIdx: slotIdx, occupied: true)
 
 proc ptrHashDelete(key: uint) {.inline.} =

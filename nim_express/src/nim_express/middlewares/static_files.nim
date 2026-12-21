@@ -6,6 +6,7 @@ import file_helpers
 import nim_utils/helpers/simd_str
 
 type
+  ## Configuration options for the static cache middleware.
   StaticCacheOptions* = object
     defaultMaxAgeSeconds*: int
     immutableMaxAgeSeconds*: int

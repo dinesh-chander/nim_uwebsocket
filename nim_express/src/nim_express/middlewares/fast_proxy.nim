@@ -6,16 +6,23 @@ import nim_fasthttpclient/client as fastclient
 import nim_fasthttpclient/types as fasttypes
 
 const
+  ## ``DefaultFastProxyRequestTimeoutMs`` type used by the middleware.
   DefaultFastProxyRequestTimeoutMs* = 30_000
+  ## ``DefaultFastProxyConnectTimeoutMs`` type used by the middleware.
   DefaultFastProxyConnectTimeoutMs* = 5_000
+  ## ``DefaultFastProxyMaxRequestBytes`` type used by the middleware.
   DefaultFastProxyMaxRequestBytes* = 8 * 1024 * 1024
+  ## ``DefaultFastProxyMaxResponseBytes`` type used by the middleware.
   DefaultFastProxyMaxResponseBytes* = 16 * 1024 * 1024
 
 type
+  ## Closure type ``FastProxyTargetResolver``.
   FastProxyTargetResolver* = proc(req: Req): string {.closure.}
 
+  ## Closure type ``FastProxyPathRewriter``.
   FastProxyPathRewriter* = proc(path: string): string {.closure.}
 
+  ## Enumeration of ``FastProxyHostValidation`` values.
   FastProxyHostValidation* = enum
     ## hostPublic: the host is a public IP literal or all resolved addresses
     ## are public.
@@ -34,6 +41,7 @@ type
     start: int
     finish: int
 
+  ## Configuration options for the fast proxy middleware.
   FastProxyOptions* = object
     target*: string
     targetResolver*: FastProxyTargetResolver
@@ -922,6 +930,12 @@ proc fastProxy*(options: FastProxyOptions = defaultFastProxyOptions()): AsyncMid
     let retFuture = newFuture[void]("fastProxy")
 
     if clientPtr == nil:
+      # No upstream client configured: fail loudly with 502 instead of
+      # completing silently and leaving the request unanswered.
+      if not res.finished:
+        res.status(502)
+        res.set("Content-Type", "application/json; charset=utf-8")
+        res.send("""{"error":"Bad Gateway: no proxy client configured"}""")
       retFuture.complete()
       return retFuture
 

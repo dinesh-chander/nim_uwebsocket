@@ -63,7 +63,6 @@ type
     maxDepth*: int
     maxInputBytes*: int
     maxArrayItems*: int
-    useSimdWhenAvailable*: bool
     preferBorrowedStrings*: bool
 
   FastJson* = ref object
@@ -96,7 +95,6 @@ proc defaultFastJsonOptions*(): FastJsonOptions =
     maxDepth: 256,
     maxInputBytes: 64 * 1024 * 1024,
     maxArrayItems: 1_000_000,
-    useSimdWhenAvailable: true,
     preferBorrowedStrings: false
   )
 
@@ -255,9 +253,21 @@ proc deserialize*[T](fj: FastJson; stream: Stream; _: typedesc[T]): T =
   fj.deserialize(readStreamLimited(stream, fj.options.maxInputBytes), T)
 
 ## Returns true if the JSON text is syntactically valid and within the input size limit.
-proc isValidJson*(fj: FastJson; json: string): bool {.inline.} =
+proc isValidJson*(fj: FastJson; json: string): bool =
   if fj.options.maxInputBytes > 0 and json.len > fj.options.maxInputBytes:
     return false
+  if fj.options.maxArrayItems < 0:
+    return false
+  var arrayChanged, depthChanged = false
+  let previousArrayLimit =
+    direct_engine.setJsonArrayItemLimitIfChanged(fj.options.maxArrayItems, arrayChanged)
+  let previousDepthLimit =
+    direct_engine.setJsonParseDepthLimitIfChanged(fj.options.maxDepth, depthChanged)
+  defer:
+    if arrayChanged:
+      discard direct_engine.setJsonArrayItemLimit(previousArrayLimit)
+    if depthChanged:
+      discard direct_engine.setJsonParseDepthLimit(previousDepthLimit)
   direct_engine.isValidJsonDirect(json)
 
 ## Returns true if the byte sequence is syntactically valid JSON within the input size limit.

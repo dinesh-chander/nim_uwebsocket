@@ -25,6 +25,7 @@ import common
 import nim_utils/helpers/fast_map
 
 type
+  ## Configuration options for the cors middleware.
   CorsOptions* = object
     origin*: string
     allowedOrigins*: seq[string]

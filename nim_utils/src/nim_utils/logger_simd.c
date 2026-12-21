@@ -25,26 +25,33 @@ static const uint8_t escape_lens_log[256] = {
     [0x22] = 2, [0x5C] = 2
 };
 
+/* Count-trailing-zeros helpers: __builtin_ctz* does not exist on MSVC, and
+ * the x86_64 / ARM64 branches below are also compiled by MSVC. Callers only
+ * invoke these on non-zero values. */
+#if defined(__GNUC__) || defined(__clang__)
+#define LOG_CTZ_UNUSED __attribute__((unused))
+#else
+#define LOG_CTZ_UNUSED
+#endif
+#if defined(_MSC_VER)
+#include <intrin.h>
+LOG_CTZ_UNUSED static inline unsigned log_ctz32(unsigned x) {
+    unsigned long idx;
+    _BitScanForward(&idx, x);
+    return (unsigned)idx;
+}
+LOG_CTZ_UNUSED static inline unsigned log_ctz64(unsigned long long x) {
+    unsigned long idx;
+    _BitScanForward64(&idx, x);
+    return (unsigned)idx;
+}
+#else
+LOG_CTZ_UNUSED static inline unsigned log_ctz32(unsigned x) { return (unsigned)__builtin_ctz(x); }
+LOG_CTZ_UNUSED static inline unsigned log_ctz64(unsigned long long x) { return (unsigned)__builtin_ctzll(x); }
+#endif
+
 #if defined(__aarch64__)
 #include <arm_neon.h>
-
-size_t log_find_field_sep(const uint8_t *data, size_t len) {
-    size_t i = 0;
-    const uint8x16_t v_sep = vdupq_n_u8(0x1F);
-    while (i + 16 <= len) {
-        uint8x16_t chunk = vld1q_u8(data + i);
-        uint8x16_t eq = vceqq_u8(chunk, v_sep);
-        uint64_t lo = vgetq_lane_u64(vreinterpretq_u64_u8(eq), 0);
-        uint64_t hi = vgetq_lane_u64(vreinterpretq_u64_u8(eq), 1);
-        if (lo) return i + (size_t)(__builtin_ctzll(lo) >> 3);
-        if (hi) return i + 8 + (size_t)(__builtin_ctzll(hi) >> 3);
-        i += 16;
-    }
-    for (; i < len; i++) {
-        if (data[i] == 0x1F) return i;
-    }
-    return len;
-}
 
 size_t log_json_escape(const uint8_t *src, size_t len, uint8_t *dst) {
     size_t d = 0, i = 0;
@@ -66,8 +73,8 @@ size_t log_json_escape(const uint8_t *src, size_t len, uint8_t *dst) {
             d += 16; i += 16;
         } else {
             size_t unsafe_pos;
-            if (lo) unsafe_pos = i + (size_t)(__builtin_ctzll(lo) >> 3);
-            else    unsafe_pos = i + 8 + (size_t)(__builtin_ctzll(hi) >> 3);
+            if (lo) unsafe_pos = i + (size_t)(log_ctz64(lo) >> 3);
+            else    unsafe_pos = i + 8 + (size_t)(log_ctz64(hi) >> 3);
             size_t safe_len = unsafe_pos - i;
             if (safe_len > 0) { memcpy(dst + d, src + i, safe_len); d += safe_len; }
             uint8_t b = src[unsafe_pos];
@@ -116,21 +123,6 @@ int log_needs_escape(const uint8_t *src, size_t len) {
 #elif defined(__x86_64__) || defined(_M_X64)
 #include <emmintrin.h>
 
-size_t log_find_field_sep(const uint8_t *data, size_t len) {
-    size_t i = 0;
-    const __m128i v_sep = _mm_set1_epi8(0x1F);
-    while (i + 16 <= len) {
-        __m128i chunk = _mm_loadu_si128((const __m128i *)(data + i));
-        int mask = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, v_sep));
-        if (mask) return i + (size_t)__builtin_ctz(mask);
-        i += 16;
-    }
-    for (; i < len; i++) {
-        if (data[i] == 0x1F) return i;
-    }
-    return len;
-}
-
 size_t log_json_escape(const uint8_t *src, size_t len, uint8_t *dst) {
     size_t d = 0, i = 0;
     const __m128i v_quote = _mm_set1_epi8(0x22);
@@ -147,7 +139,7 @@ size_t log_json_escape(const uint8_t *src, size_t len, uint8_t *dst) {
             _mm_storeu_si128((__m128i *)(dst + d), chunk);
             d += 16; i += 16;
         } else {
-            size_t unsafe_pos = i + (size_t)__builtin_ctz(mask);
+            size_t unsafe_pos = i + (size_t)log_ctz32(mask);
             size_t safe_len = unsafe_pos - i;
             if (safe_len > 0) { memcpy(dst + d, src + i, safe_len); d += safe_len; }
             uint8_t b = src[unsafe_pos];
@@ -192,13 +184,6 @@ int log_needs_escape(const uint8_t *src, size_t len) {
 }
 
 #else
-
-size_t log_find_field_sep(const uint8_t *data, size_t len) {
-    for (size_t i = 0; i < len; i++) {
-        if (data[i] == 0x1F) return i;
-    }
-    return len;
-}
 
 size_t log_json_escape(const uint8_t *src, size_t len, uint8_t *dst) {
     size_t d = 0;

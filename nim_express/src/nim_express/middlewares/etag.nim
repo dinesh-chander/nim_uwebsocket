@@ -10,19 +10,25 @@ import etag_core
 export etag_core
 
 type
+  ## Enumeration of ``ETagMode`` values.
   ETagMode* = enum
     etWeak
     etStrong
 
+  ## Configuration options for the e tag middleware.
   ETagOptions* = object
     mode*: ETagMode
     allowedMethods*: set[HttpMethod]
     respectExistingHeader*: bool
 
 const
+  ## ``EtagLocalEnabled`` type used by the middleware.
   EtagLocalEnabled* = "_etag_enabled"
+  ## ``EtagLocalMode`` type used by the middleware.
   EtagLocalMode* = "_etag_mode"
+  ## ``EtagLocalAllowedMethods`` type used by the middleware.
   EtagLocalAllowedMethods* = "_etag_allowed_methods"
+  ## ``EtagLocalRespectExisting`` type used by the middleware.
   EtagLocalRespectExisting* = "_etag_respect_existing"
 ## Returns ETagOptions defaults: weak mode, ``hmGet`` and ``hmHead`` only, existing ETag headers respected.
 proc defaultETagOptions*(): ETagOptions {.inline, noSideEffect.} =

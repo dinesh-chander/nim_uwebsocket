@@ -58,7 +58,10 @@ proc newMockHttpRequest(
   result.query = newFastMap[string]()
   discard result.query.reserve(8)
   for (k, v) in headerMap:
-    result.headers[k] = v
+    # FastMap `put` reports oversized keys/values with `false` instead of
+    # raising; the mock rejects them like the native parser does.
+    if not result.headers.put(k, v):
+      raise newException(ValueError, "mock header map rejects oversized key or value")
 
 proc newMockRequest(
   pathVal: string = "/",

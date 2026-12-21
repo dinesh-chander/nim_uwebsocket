@@ -4,6 +4,7 @@ import std/[asyncdispatch, strutils, sysrand]
 import common
 
 type
+  ## Configuration options for the csrf middleware.
   CsrfOptions* = object
     cookieName*: string
     headerName*: string

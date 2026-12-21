@@ -48,6 +48,27 @@ suite "Fragment windowing":
     check tooWide.statusCode == 400
     check tooWide.error.len > 0
 
+  test "window cap boundary uses span without overflow":
+    # span == maxWindowItems is allowed; span == maxWindowItems + 1 is not.
+    let atCap = resolveWindowedItemsRange("items=0-127", totalItems = 1000, maxWindowItems = 128)
+    check atCap.statusCode == 206
+    check atCap.limit == 128
+    let overCap = resolveWindowedItemsRange("items=0-128", totalItems = 1000, maxWindowItems = 128)
+    check overCap.statusCode == 400
+
+  test "window cap check does not overflow at high(int) finish":
+    # finish - start + 1 would wrap to low(int) and bypass the cap.
+    let huge = resolveWindowedItemsRange("items=0-" & $high(int), totalItems = 100, maxWindowItems = 10)
+    check huge.statusCode == 400
+    check huge.error.len > 0
+    # Without a cap, finish is clamped to total - 1 before limit computation.
+    let clamped = resolveWindowedItemsRange("items=0-" & $high(int), totalItems = 100)
+    check clamped.statusCode == 206
+    check clamped.finish == 99
+    check clamped.limit == 100
+    let unparseable = resolveWindowedItemsRange("items=0-99999999999999999999", totalItems = 100, maxWindowItems = 10)
+    check unparseable.statusCode == 400
+
   test "response helpers set range headers":
     var native: HttpResponse
     new(native)

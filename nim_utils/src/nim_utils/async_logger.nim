@@ -121,6 +121,9 @@ type
     stopFlag: Atomic[bool]
     closed: Atomic[bool]
     level: Atomic[int]
+    producerRefs: Atomic[int]
+    flushRequested: Atomic[bool]
+    openFailed: bool
     fd: cint
     cachedTsSec: int64
     cachedTsMs: int
@@ -456,6 +459,18 @@ proc copyLogBytes(dst: ptr UncheckedArray[byte], pos: var int, src: string, srcL
 
 proc drainRing(logger: AsyncLogger, fb: var FlushBuf)
 
+when compileOption("threads"):
+  proc publishHead(logger: AsyncLogger, newHead: int) {.inline.} =
+    # Publish under flushLock and signal while holding it, so the flush
+    # thread's check-then-wait under the same lock cannot miss the wake.
+    acquire(logger.flushLock)
+    logger.head.store(newHead, moRelease)
+    signal(logger.flushCond)
+    release(logger.flushLock)
+else:
+  proc publishHead(logger: AsyncLogger, newHead: int) {.inline.} =
+    logger.head.store(newHead, moRelease)
+
 ## Forward declaration of the no-field ``log`` overload.
 proc log*(logger: AsyncLogger, level: LogLevel, msg: string) {.inline.}
 ## Forward declaration of the field-carrying ``log`` overload.
@@ -464,7 +479,10 @@ proc log*(logger: AsyncLogger, level: LogLevel, msg: string,
 
 ## Enqueues ``msg`` at ``level`` into the ``AsyncLogger`` ring buffer.
 proc log*(logger: AsyncLogger, level: LogLevel, msg: string) {.inline.} =
-  if logger == nil or logger.closed.load(moAcquire): return
+  if logger == nil: return
+  discard logger.producerRefs.fetchAdd(1, moRelaxed)
+  defer: discard logger.producerRefs.fetchSub(1, moRelaxed)
+  if logger.closed.load(moAcquire): return
   if ord(level) < logger.level.load(moRelaxed): return
   var ts: Timespec
   discard clock_gettime(CLOCK_REALTIME, ts)
@@ -508,12 +526,15 @@ proc log*(logger: AsyncLogger, level: LogLevel, msg: string) {.inline.} =
   logger.slots[idx].tsec = ts.tv_sec.int64
   logger.slots[idx].tnsec = ts.tv_nsec.int64
   logger.slots[idx].len.store(int32(pos + 1), moRelease)
-  logger.head.store(head + 1, moRelease)
+  publishHead(logger, head + 1)
 
 ## Enqueues ``msg`` with key-value ``fields`` at ``level`` into the ring buffer.
 proc log*(logger: AsyncLogger, level: LogLevel, msg: string,
           fields: openArray[(string, string)]) {.inline.} =
-  if logger == nil or logger.closed.load(moAcquire): return
+  if logger == nil: return
+  discard logger.producerRefs.fetchAdd(1, moRelaxed)
+  defer: discard logger.producerRefs.fetchSub(1, moRelaxed)
+  if logger.closed.load(moAcquire): return
   if ord(level) < logger.level.load(moRelaxed): return
   var ts: Timespec
   discard clock_gettime(CLOCK_REALTIME, ts)
@@ -563,7 +584,7 @@ proc log*(logger: AsyncLogger, level: LogLevel, msg: string,
   logger.slots[idx].tsec = ts.tv_sec.int64
   logger.slots[idx].tnsec = ts.tv_nsec.int64
   logger.slots[idx].len.store(int32(pos + 1), moRelease)
-  logger.head.store(head + 1, moRelease)
+  publishHead(logger, head + 1)
 
 ## Logs ``msg`` at trace level through the ``AsyncLogger``.
 proc trace*(logger: AsyncLogger, msg: string) {.inline.} = logger.log(llTrace, msg)
@@ -593,7 +614,10 @@ proc fatal*(logger: AsyncLogger, msg: string, fields: openArray[(string, string)
 
 ## Logs ``msg`` at ``level`` and appends the JSON form of ``obj`` as raw fields.
 proc logObj*[T: object | ref object](logger: AsyncLogger, level: LogLevel, msg: string, obj: T) {.inline.} =
-  if logger == nil or logger.closed.load(moAcquire): return
+  if logger == nil: return
+  discard logger.producerRefs.fetchAdd(1, moRelaxed)
+  defer: discard logger.producerRefs.fetchSub(1, moRelaxed)
+  if logger.closed.load(moAcquire): return
   if ord(level) < logger.level.load(moRelaxed): return
   var ts: Timespec
   discard clock_gettime(CLOCK_REALTIME, ts)
@@ -671,7 +695,7 @@ proc logObj*[T: object | ref object](logger: AsyncLogger, level: LogLevel, msg: 
   logger.slots[idx].tsec = ts.tv_sec.int64
   logger.slots[idx].tnsec = ts.tv_nsec.int64
   logger.slots[idx].len.store(int32(pos + 1), moRelease)
-  logger.head.store(head + 1, moRelease)
+  publishHead(logger, head + 1)
 
 ## Logs ``msg`` at trace level with the JSON form of ``obj`` appended.
 proc traceObj*[T: object | ref object](logger: AsyncLogger, msg: string, obj: T) {.inline.} = logger.logObj(llTrace, msg, obj)
@@ -906,19 +930,48 @@ proc drainRing(logger: AsyncLogger, fb: var FlushBuf) =
   logger.flushedTail.store(current, moRelease)
 
 when compileOption("threads"):
+  proc monoNowNs(): int64 {.inline.} =
+    var ts: Timespec
+    discard clock_gettime(CLOCK_MONOTONIC, ts)
+    ts.tv_sec.int64 * 1_000_000_000 + ts.tv_nsec.int64
+
   proc flushThreadProc(loggerPtr: ptr AsyncLoggerObj) {.thread.} =
     let logger = cast[AsyncLogger](loggerPtr)
-    let rawMs = logger.config.flushIntervalMs
-    let sleepDurNs = if rawMs > 2000: 2_000_000_000 else: rawMs * 1_000_000
+    let intervalNs = max(1, logger.config.flushIntervalMs) * 1_000_000'i64
     var fb = initFlushBuf(logger.maxEntry, 64)
-    while not logger.stopFlag.load(moAcquire):
+    # Start the interval clock at thread start so the first drain also
+    # waits flushIntervalMs (matching the previous polling cadence).
+    var lastDrainNs = monoNowNs()
+    while true:
+      # Sleep on flushCond until pending data is due (flushIntervalMs since
+      # the last drain, or a flush() request), then drain. publishHead and
+      # flush() signal under flushLock, so check-then-wait cannot miss a
+      # wake; a not-yet-due wake sleeps the remainder outside the lock.
+      acquire(logger.flushLock)
+      while logger.head.load(moAcquire) == logger.tail.load(moAcquire) and
+            not logger.stopFlag.load(moAcquire) and
+            not logger.flushRequested.load(moAcquire):
+        wait(logger.flushCond, logger.flushLock)
+      let force = logger.flushRequested.load(moAcquire)
+      logger.flushRequested.store(false, moRelaxed)
+      let shouldStop = logger.stopFlag.load(moAcquire)
+      let nowNs = monoNowNs()
+      if logger.head.load(moAcquire) != logger.tail.load(moAcquire) and
+         not force and not shouldStop and
+         nowNs - lastDrainNs < intervalNs:
+        release(logger.flushLock)
+        sleepNs((intervalNs - (nowNs - lastDrainNs)).int)
+        continue
+      release(logger.flushLock)
       try:
         drainRing(logger, fb)
       except CatchableError:
         # A failure in the flush thread (e.g. OOM) drops the batch and keeps the
         # thread alive; it must never take down the host process.
         discard logger.writeErrors.fetchAdd(1, moRelaxed)
-      sleepNs(sleepDurNs)
+      lastDrainNs = monoNowNs()
+      if shouldStop:
+        break
     for retry in 0..10:
       try:
         drainRing(logger, fb)
@@ -955,8 +1008,16 @@ proc newAsyncLogger*(config: AsyncLoggerConfig = defaultConfig()): AsyncLogger =
   of loStdout: logger.fd = cint(1)
   of loStderr: logger.fd = cint(2)
   of loFile:
-    logger.fd = open(cstring(cfg.filePath), O_WRONLY or O_CREAT or O_APPEND, 0o644)
-    if logger.fd < 0: logger.fd = cint(2)
+    logger.fd = open(cstring(cfg.filePath),
+                     O_WRONLY or O_CREAT or O_APPEND or O_CLOEXEC, 0o644)
+    if logger.fd < 0:
+      # Surface the failure once on stderr instead of silently falling
+      # back; entries still go to stderr so logging is not lost.
+      logger.openFailed = true
+      logger.fd = cint(2)
+      let diag = "async_logger: failed to open log file '" & cfg.filePath &
+                 "'; falling back to stderr\n"
+      discard write(cint(2), unsafeAddr diag[0], diag.len)
   when compileOption("threads"):
     initLock(logger.flushLock)
     initCond(logger.flushCond)
@@ -975,8 +1036,9 @@ proc close*(logger: AsyncLogger) =
     if not logger.closed.compareExchange(expected, true, moSequentiallyConsistent, moSequentiallyConsistent):
       return
     logger.stopFlag.store(true, moRelease)
-    acquire(logger.producerLock)
-    release(logger.producerLock)
+    acquire(logger.flushLock)
+    broadcast(logger.flushCond)
+    release(logger.flushLock)
   else:
     var expected = false
     if not logger.closed.compareExchange(expected, true, moSequentiallyConsistent, moSequentiallyConsistent):
@@ -984,6 +1046,12 @@ proc close*(logger: AsyncLogger) =
     logger.stopFlag.store(true, moRelease)
   when compileOption("threads"):
     joinThread(logger.flushThread)
+    # Wait for producers that passed the closed check to finish before
+    # deinitializing locks or freeing the ring: any producer that
+    # increments producerRefs after closed is set sees closed and exits
+    # without touching the ring, so a zero count here is quiescent.
+    while logger.producerRefs.load(moAcquire) != 0:
+      sleepNs(100_000)
     deinitLock(logger.flushLock)
     deinitCond(logger.flushCond)
     deinitLock(logger.producerLock)
@@ -991,6 +1059,8 @@ proc close*(logger: AsyncLogger) =
     var fb = initFlushBuf(logger.maxEntry, 64)
     drainRing(logger, fb)
     deinitFlushBuf(fb)
+    while logger.producerRefs.load(moAcquire) != 0:
+      sleepNs(100_000)
   if logger.config.output == loFile and logger.fd > 2:
     discard posix.close(logger.fd)
     logger.fd = -1
@@ -1016,6 +1086,10 @@ proc dispose*(logger: var AsyncLogger) {.inline.} =
 proc flush*(logger: AsyncLogger) =
   if logger == nil or logger.closed.load(moAcquire): return
   when compileOption("threads"):
+    acquire(logger.flushLock)
+    logger.flushRequested.store(true, moRelease)
+    signal(logger.flushCond)
+    release(logger.flushLock)
     let target = logger.head.load(moAcquire)
     var spins = 0
     while logger.flushedTail.load(moAcquire) < target:
@@ -1037,6 +1111,11 @@ proc droppedCount*(logger: AsyncLogger): int64 =
 proc writeErrorCount*(logger: AsyncLogger): int64 =
   if logger == nil: return 0
   logger.writeErrors.load(moRelaxed)
+
+## Returns true when a file-backed logger could not open its file and fell back to stderr.
+proc fileOpenFailed*(logger: AsyncLogger): bool =
+  if logger == nil: return false
+  logger.openFailed
 
 ## Changes the minimum ``LogLevel`` that ``logger`` will emit.
 proc setLevel*(logger: AsyncLogger, level: LogLevel) =
@@ -1079,10 +1158,25 @@ proc closeDefaultLogger*() =
     defaultLogger = nil
     if old != nil: destroy(old)
 
+## Runs ``callback`` with the current default logger while holding the
+## publication lock, so the borrowed logger cannot be destroyed mid-use.
+## The callback is not invoked when no default logger is installed.
+proc withDefaultLogger*(callback: proc(logger: AsyncLogger) {.gcsafe.}) =
+  when compileOption("threads"):
+    ensureDefaultLoggerLock()
+    acquire(defaultLoggerLock)
+    if defaultLogger != nil:
+      callback(defaultLogger)
+    release(defaultLoggerLock)
+  else:
+    if defaultLogger != nil:
+      callback(defaultLogger)
+
 ## Return the current default logger as a borrowed pointer.
-## Prefer logDefault/flushDefaultLogger for concurrent code because they hold
-## the publication lock across the operation.
-proc getDefaultLogger*(): AsyncLogger =
+## Deprecated: the returned pointer may dangle once another thread swaps
+## or closes the default logger. Use ``withDefaultLogger`` instead so the
+## logger stays alive for the duration of the callback.
+proc getDefaultLogger*(): AsyncLogger {.deprecated: "use withDefaultLogger instead; the returned pointer may dangle after a default-logger swap".} =
   when compileOption("threads"):
     ensureDefaultLoggerLock()
     acquire(defaultLoggerLock)
@@ -1093,7 +1187,14 @@ proc getDefaultLogger*(): AsyncLogger =
 
 ## Returns true when a default ``AsyncLogger`` is installed.
 proc defaultLoggerIsSet*(): bool {.inline.} =
-  getDefaultLogger() != nil
+  when compileOption("threads"):
+    ensureDefaultLoggerLock()
+    acquire(defaultLoggerLock)
+    let installed = defaultLogger != nil
+    release(defaultLoggerLock)
+    installed
+  else:
+    defaultLogger != nil
 
 ## Logs ``message`` at ``level`` through the current default ``AsyncLogger``.
 proc logDefault*(level: LogLevel, message: string) =

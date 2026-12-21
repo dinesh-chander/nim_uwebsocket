@@ -114,6 +114,32 @@ suite "nim_utils fast collections helpers":
     check $value == "second"
     map.close()
 
+  test "fast_map plain lookups resolve foreign-hash entries via key-only fallback":
+    let map = newFastMap[string](8)
+    const foreign = 0xDEAD_BEEF_CAFE_1234'u64
+    check map.putHashed("foreign", foreign, "found")
+    check map.contains("foreign")
+    check map.get("foreign", "") == "found"
+    check map.getLen("foreign") == 5
+    var view: fast_map.FastStringView
+    check map.tryGetView("foreign", view)
+    check $view == "found"
+    check map.del("foreign")
+    check not map.contains("foreign")
+    map.close()
+
+    let intMap = newFastMap[int64](8)
+    check intMap.put("n", 7'i64)
+    var mutated = false
+    expect ValueError:
+      for k, v in intMap.mpairs():
+        discard k
+        discard v
+        if not mutated:
+          mutated = true
+          discard intMap.put("extra", 1'i64)
+    intMap.close()
+
   test "fast_map rejects oversized keys before Swiss-table byte comparison":
     let map = newFastMap[string](8)
     const forcedHash = 0xA5A5_A5A5_A5A5_A5A5'u64
@@ -127,10 +153,30 @@ suite "nim_utils fast collections helpers":
     var value: fast_map.FastStringView
     check not map.tryGetViewHashed(overKey, forcedHash, value)
     check not map.contains(overKey)
+    # Bool APIs report oversized keys/values as false instead of raising.
+    check not map.put(overKey, "too-long")
+    check not map.putHashed(overKey, forcedHash, "too-long")
+    check not map.putC(cstring(overKey), cstring("too-long"))
+    check not map.containsC(cstring(overKey))
+    check not map.delC(cstring(overKey))
+    map.close()
+
+  test "fast_map string assignment raises on oversized key or value":
+    let map = newFastMap[string](8)
+    map["stable"] = "old-value"
+    let overKey = repeat("a", 65536)
+    let hugeValue = repeat("x", 65536)
     expect ValueError:
-      discard map.put(overKey, "too-long")
+      map[overKey] = "too-long"
     expect ValueError:
-      discard map.putHashed(overKey, forcedHash, "too-long")
+      map["stable"] = hugeValue
+    check map.get("stable", "") == "old-value"
+    check not map.contains(overKey)
+    # Bool APIs keep returning false for oversized entries.
+    check not map.put(overKey, "too-long")
+    check not map.put("stable", hugeValue)
+    map["at-limit"] = repeat("y", 65535)
+    check map.get("at-limit", "").len == 65535
     map.close()
 
   test "fast_map rejects impossible reserve before allocation":
@@ -180,8 +226,7 @@ suite "nim_utils fast collections helpers":
       check $before == "old-value"
 
       let hugeValue = repeat("x", 65536)
-      expect ValueError:
-        discard map.put("stable", hugeValue)
+      check not map.put("stable", hugeValue)
 
       var after: fast_map.FastStringView
       check map.tryGetView("stable", after)

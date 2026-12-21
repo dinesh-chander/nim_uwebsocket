@@ -71,11 +71,14 @@ suite "exp stability iter 51-60":
     check panicCount == 1
     check executed == 1
 
-  test "binary ws handler path is routed via guarded dispatch":
-    let repoRoot = currentSourcePath().parentDir.parentDir.parentDir
-    let source = readFile(repoRoot / "nim_usockets/src/nim_usockets/http.nim")
-    check source.contains("if not deliverWebSocketMessage(sockData, s, opcode, messagePayload, wsHandler, wsRawHandler, wsConn):")
-    check source.contains("if not deliverWebSocketMessage(sockData, s, msgOpcode, msgPayload, wsHandler, wsRawHandler, wsConn):")
+  test "deliverWebSocketMessage dispatches text and binary payloads to wsHandler":
+    var ws = WebSocket()
+    var seen: seq[(string, bool)] = @[]
+    let handler: WebSocketHandler = proc(ws: WebSocket, message: string, isBinary: bool) =
+      seen.add((message, isBinary))
+    check deliverWebSocketMessage(nil, nil, 0x1, "hello", handler, nil, ws)
+    check deliverWebSocketMessage(nil, nil, 0x2, "raw-bytes", handler, nil, ws)
+    check seen == @[("hello", false), ("raw-bytes", true)]
 
   test "websocket optimization preserves coalesced frame bytes after long upgrade":
     var sockData: SocketData

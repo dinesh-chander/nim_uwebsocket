@@ -88,7 +88,7 @@ let encodedLong = huffmanEncodeStr(longStr)
 echo ""
 echo "HPACK Micro-Benchmarks"
 echo "======================"
-echo fmt"  Platform: macOS ARM64 | Nim {NimVersion}"
+echo fmt"  Platform: {hostCPU} {hostOS} | Nim {NimVersion}"
 echo fmt"  Min duration: {MinDurationNs div 1_000_000}ms | Min iterations: {MinIterations}"
 echo ""
 

@@ -6,15 +6,18 @@ import common
 import logger
 
 type
+  ## Enumeration of ``ErrorResponseFormat`` values.
   ErrorResponseFormat* = enum
     erfJson
     erfPlainText
 
+  ## Closure type ``ErrorReportHook``.
   ErrorReportHook* = proc(err: ref Exception, req: Req, path: string) {.closure.}
     ## Invoked when an exception is caught. `path` is the raw decoded request
     ## path (unsanitized) and may contain control characters; sanitize it
     ## before writing to structured logging systems.
 
+  ## Configuration options for the panic recovery middleware.
   PanicRecoveryOptions* = object
     responseFormat*: ErrorResponseFormat
     ## Log caught errors to stderr.

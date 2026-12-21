@@ -164,6 +164,17 @@ block stringEmptyHuffman:
   let s = hpackDecodeString(cast[seq[byte]](buf), pos)
   check(s == "", "empty huffman string round-trips")
 
+block stringEmptyHuffmanFollowedByPlain:
+  var buf = ""
+  hpackEncodeString(buf, "", true)
+  hpackEncodeString(buf, "x", false)
+  var pos = 0
+  let first = hpackDecodeString(cast[seq[byte]](buf), pos)
+  check(first == "", "empty huffman string before another string decodes")
+  let second = hpackDecodeString(cast[seq[byte]](buf), pos)
+  check(second == "x", "string after empty huffman string decodes")
+  check(pos == buf.len, "pos advances past empty huffman string")
+
 block stringLongPlain:
   let long = newString(500)
   var buf = ""

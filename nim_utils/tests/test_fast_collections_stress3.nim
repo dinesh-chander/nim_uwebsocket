@@ -74,21 +74,18 @@ suite "nim_utils hashed api and lifecycle stress":
     check m.getViewHashed("missing-key", fast_map.hashKey("missing-key")).len == 0
     check m.getLenHashed("missing-key", fast_map.hashKey("missing-key"), -1) == -1
     # Arbitrary caller hashes (NOT hashKey output): replace-by-key must keep
-    # working via the key-only fallback and lookups with the same arbitrary
-    # hash must hit. Pinned contract: plain get/del re-hash, so entries
-    # stored under a foreign hash are legitimately invisible to them; only
-    # hashed reads / putHashed with the SAME hash resolve them.
+    # working via the key-only fallback, and every lookup path (hashed and
+    # plain) resolves the entry through the same fallback once
+    # hashConsistent is false.
     let h1 = 0xDEAD_BEEF_CAFE_1234'u64
     check m.putHashed("hashed-x", h1, "one")
     check m.putHashed("hashed-x", h1, "two")
     check $m.getViewHashed("hashed-x", h1) == "two"
     check m.len == oracle.len + 1
-    check m.get("hashed-x") == ""
-    check not m.del("hashed-x")
-    # There is no delHashed API, so this foreign-hash entry is permanent
-    # (by pinned contract): keep it OUT of the oracle sweep below and count
-    # it separately.
-    let foreignExtra = 1
+    check m.get("hashed-x") == "two"
+    check m.contains("hashed-x")
+    check m.del("hashed-x")
+    check m.len == oracle.len
     # hashKey-hashed entries remain fully visible to the plain lane
     check m.putHashed("hashed-y", fast_map.hashKey("hashed-y"), "why")
     oracle["hashed-y"] = "why"
@@ -109,12 +106,9 @@ suite "nim_utils hashed api and lifecycle stress":
         var seen = 0
         for k, v in m.pairs:
           inc seen
-          if k == "hashed-x":
-            check v == "two"
-            continue
           check oracle.hasKey(k)
           check oracle[k] == v
-        check seen == oracle.len + foreignExtra
+        check seen == oracle.len
         # getView on every remaining key
         for k in oracle.keys:
           check $m.getView(k) == oracle[k]

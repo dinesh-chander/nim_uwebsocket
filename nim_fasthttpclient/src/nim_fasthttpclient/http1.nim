@@ -2,15 +2,27 @@ import std/[strutils]
 import types
 import validation
 
-# Optional SSE2 CRLF (\r\n) finder via nimsimd for the per-line response scan.
-# Portable byte scan is the fallback (and the default under -d:nimHttp1CrlfPortable).
+# Optional SIMD CRLF (\r\n) finder via nimsimd for the per-line response
+# scan. Portable byte scan is the fallback (and the default under
+# -d:nimHttp1CrlfPortable). Gates key off the target CPU, not hostCPU, so a
+# cross-compile from x86 to arm64 selects NEON instead of SSE2; i386 is
+# excluded because SSE2 is not part of its baseline ISA.
 const http1CrlfUseSse2* =
-  (hostCPU == "amd64" or hostCPU == "i386") and
+  defined(amd64) and
+  (defined(gcc) or defined(clang)) and
+  not defined(js) and not defined(nimHttp1CrlfPortable) and not defined(vcc)
+
+## True when the NEON CRLF finder is compiled in on arm64.
+const http1CrlfUseNeon* =
+  (defined(arm64) or defined(aarch64)) and
   (defined(gcc) or defined(clang)) and
   not defined(js) and not defined(nimHttp1CrlfPortable)
 
 when http1CrlfUseSse2:
   import nimsimd/sse2
+
+when http1CrlfUseNeon:
+  import nimsimd/neon
 
 const MethodStrings*: array[HttpMethod, string] = [
   hmGet: "GET",
@@ -87,6 +99,7 @@ const
   MaxHttp1StatusLineLen* = 1024
   MaxHttp1HeaderLineLen* = 8192
   MaxHttp1HeaderBytes* = 64 * 1024
+  MaxChunkSizeLineLen* = 64
 
 ## Creates a new ``Http1Parser`` in the initial status-line state with keep-alive enabled.
 proc initHttp1Parser*(): Http1Parser {.inline.} =
@@ -133,9 +146,10 @@ proc toLowerInPlace(s: var string) {.inline.} =
       s[i] = chr(ord(c) + 32)
 
 proc findCrLf(data: string, start: int): int {.inline.} =
-  ## Find the next \r\n at/after `start`, or -1. SSE2 (nimsimd) tests 16 byte
-  ## pairs per vector; a scalar tail resolves the short remainder. The SIMD
-  ## loop only runs while 17 bytes remain, so short lines use the tail only.
+  ## Find the next \r\n at/after `start`, or -1. SIMD (nimsimd SSE2 on amd64,
+  ## NEON on arm64) tests 16 byte pairs per vector; a scalar tail resolves the
+  ## short remainder. The SIMD loop only runs while 17 bytes remain, so short
+  ## lines use the tail only.
   var i = start
   let len = data.len
   when http1CrlfUseSse2:
@@ -149,6 +163,19 @@ proc findCrLf(data: string, start: int): int {.inline.} =
         var b = 0
         while (m and 1) == 0: m = m shr 1; inc b
         return i + b
+      i += 16
+  elif http1CrlfUseNeon:
+    while i + 17 <= len:
+      let hit = vandq_u8(vceqq_u8(vld1q_u8(unsafeAddr data[i]), vdupq_n_u8(13'u8)),
+                         vceqq_u8(vld1q_u8(unsafeAddr data[i + 1]), vdupq_n_u8(10'u8)))
+      if vmaxvq_u8(hit) != 0:
+        # Vector hit: rescan the 16 starting positions scalarly (the
+        # i + 17 guard keeps data[i + j + 1] in bounds).
+        var j = 0
+        while j < 16:
+          if data[i + j] == '\r' and data[i + j + 1] == '\n':
+            return i + j
+          inc j
       i += 16
   let limit = len - 1
   while i < limit:
@@ -425,8 +452,16 @@ proc feedData*(parser: var Http1Parser, data: string, consumed: var int): bool =
     of psChunkedBody:
       let lineEnd = data.find("\r\n", pos)
       if lineEnd < 0:
+        if data.len - pos > MaxChunkSizeLineLen:
+          parser.state = psError
+          consumed = pos
+          return true
         consumed = pos
         return false
+      if lineEnd - pos > MaxChunkSizeLineLen:
+        parser.state = psError
+        consumed = pos
+        return true
       var chunkSize = 0
       if not parseChunkSizeLine(data, pos, lineEnd, chunkSize):
         parser.state = psError

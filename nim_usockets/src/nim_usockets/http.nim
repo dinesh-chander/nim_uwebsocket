@@ -40,6 +40,7 @@ when defined(nimUwebsocketsTest):
     except CatchableError:
       discard
 
+## macOS GCD main-thread error reported when listen or run is called off the main thread.
 const MacosGcdServerMainThreadError* =
   "macOS LIBUS_USE_GCD requires listen/run on the process main thread; start app.run/listen/runAuto from main or run separate processes behind nginx/haproxy"
 
@@ -217,6 +218,7 @@ const
   DefaultHandlerExecTimeoutMs = 0      # Disabled by default - handler duration varies by application
   DefaultWriteDrainTimeoutMs = 0       # Disabled by default - write drain depends on client speed
   DefaultCrossThreadDeferQueueLimit = 4096
+  ## Default per-request memory budget in bytes.
   DefaultRequestMemoryBudget* = 32 * 1024 * 1024
   LibusListenOptionDefault = 0
   LibusListenOptionExclusivePort = 2
@@ -323,20 +325,24 @@ when compileOption("threads"):
       stopping: bool
 
 type
+  ## Per-request memory budget tracking bytes used against a limit.
   RequestMemoryBudget* = object
     used*: int
     limit*: int
 
+  ## Policy for handling HTTP Expect 100-continue headers.
   ExpectContinueMode* = enum
     ecmStrictReject
     ecmAllow100Continue
 
+  ## Strategy used when coalescing queued socket writes.
   WriteCoalesceMode* = enum
     wcmAdaptive
     wcmLatency
     wcmBalanced
     wcmThroughput
 
+  ## HTTP request methods recognized by the parser.
   HttpMethod* = enum
     hmGet = "GET"
     hmPost = "POST"
@@ -348,6 +354,7 @@ type
     hmConnect = "CONNECT"
     hmTrace = "TRACE"
 
+  ## HTTP status codes with their reason phrases.
   HttpStatus* = enum
     Http100 = "100 Continue"
     Http101 = "101 Switching Protocols"
@@ -367,6 +374,7 @@ type
     Http502 = "502 Bad Gateway"
     Http503 = "503 Service Unavailable"
 
+  ## Classification of a parsed request header field.
   ParsedHeaderKind* = enum
     hkNone
     hkContentLength
@@ -381,10 +389,12 @@ type
     hkContentType
     hkCookie
 
+  ## Byte range within a socket buffer, used for zero-copy header parsing.
   ByteSlice* = object
     startPos*: int32
     endPos*: int32
 
+  ## Byte ranges for a raw parsed header key and value.
   RawHeaderSlice* = object
     keyStart*: int32
     keyEnd*: int32
@@ -392,6 +402,7 @@ type
     valEnd*: int32
     kind*: ParsedHeaderKind
 
+  ## Parsed HTTP request with headers, body and zero-copy slice state.
   HttpRequest* = ref object
     pathStr: string
     queryStr: string
@@ -565,29 +576,42 @@ proc putMergedCookieHeader(req: HttpRequest, value: string) {.inline.} =
     discard req.headers.putHashed(HeaderCookie, hashCookie, value)
 
 type
+  ## Callback invoked when a response write becomes writable.
   HttpWritableHandler* = proc(writeOffset: uint64): bool {.closure.}
+  ## Callback invoked when a new connection opens.
   ConnectionOpenHandler* = proc(remoteIp: string) {.closure.}
+  ## Callback invoked when a connection closes.
   ConnectionCloseHandler* = proc(
     remoteIp: string,
     wasWebSocket: bool,
     requestSeq: uint64,
     socketKey: uint64
   ) {.closure.}
+  ## Callback invoked when request handling starts.
   RequestStartHandler* = proc(req: HttpRequest) {.closure.}
+  ## Callback invoked when request handling ends.
   RequestEndHandler* = proc(req: HttpRequest, statusCode: int, durationMicros: int64) {.closure.}
+  ## Callback invoked before response headers are written.
   BeforeHeadersHandler* = proc(req: HttpRequest, res: HttpResponse) {.closure.}
+  ## Callback invoked before a socket write.
   BeforeWriteHandler* = proc(bytes: int, isWebSocket: bool) {.closure.}
+  ## Callback invoked after a socket write.
   AfterWriteHandler* = proc(bytes: int, ok: bool, isWebSocket: bool) {.closure.}
+  ## Callback invoked when socket backpressure is detected.
   BackpressureHandler* = proc(bufferedBytes: int64, isWebSocket: bool) {.closure.}
+  ## Action to take when websocket backpressure reaches the high-water mark.
   BackpressureHighWaterAction* = enum
     bhwDropNewest
     bhwDropOldest
     bhwClose
+  ## Decision computed for a websocket high-water backpressure event.
   BackpressureHighWaterDecision* = object
     triggered*: bool
     projectedBytes*: int64
     action*: BackpressureHighWaterAction
+  ## Callback invoked when a socket timeout fires.
   TimeoutHandler* = proc(kind: string, remoteIp: string) {.closure.}
+  ## Callback invoked with timeout phase metadata.
   TimeoutMetadataHandler* = proc(
     kind: string,
     phase: string,
@@ -595,11 +619,14 @@ type
     requestSeq: uint64,
     isWebSocket: bool
   ) {.closure.}
+  ## Callback that transforms a protocol error response.
   ProtocolErrorTransformHandler* = proc(
     statusCode: int,
     remoteIp: string
   ): tuple[statusCode: int, body: string, closeConnection: bool] {.closure.}
+  ## Callback invoked with a server error message.
   ErrorHandler* = proc(message: string) {.closure.}
+  ## Callback invoked when a handler panics.
   PanicHandler* = proc(message: string) {.closure.}
 
   OverloadRejectReason = enum
@@ -615,6 +642,7 @@ type
     tpWriteDrain
     tpWebSocketIdle
 
+  ## Response state for one request, pooled and reused across requests.
   HttpResponse* = ref object
     socket*: UsSocketPtr
     headers*: FastMap[string]
@@ -647,9 +675,11 @@ type
     h2StreamId*: uint32
     h2Conn*: H2ServerConnection
 
+  ## Handler invoked for an HTTP request and response.
   HttpHandler* = proc(req: HttpRequest, res: HttpResponse) {.closure.}
 
   # WebSocket types
+  ## WebSocket frame opcodes for data and control frames.
   WebSocketOpcode* = enum
     wsText = 0x1
     wsBinary = 0x2
@@ -657,6 +687,7 @@ type
     wsPing = 0x9
     wsPong = 0xA
 
+  ## Open WebSocket connection handle for sending frames.
   WebSocket* = ref object
     socket*: UsSocketPtr
     ssl*: cint
@@ -665,6 +696,7 @@ type
     subscriptions*: FastSet
     compressionEnabled*: bool
 
+  ## Pre-framed websocket message ready to send or broadcast.
   PreparedWsMessage* = ref object
     frame*: string
     payloadBytes*: int
@@ -676,18 +708,29 @@ type
     isBinary: bool
     isControl: bool
 
+  ## Handler invoked for incoming websocket messages.
   WebSocketHandler* = proc(ws: WebSocket, message: string, isBinary: bool) {.closure.}
+  ## Handler invoked with raw incoming websocket frame bytes.
   WebSocketRawHandler* = proc(ws: WebSocket, data: pointer, dataLen: int, isBinary: bool) {.closure.}
+  ## Handler that approves or rejects a websocket upgrade.
   WebSocketUpgradeValidateHandler* = proc(req: HttpRequest): bool {.closure.}
+  ## Handler invoked when a websocket connection opens.
   WebSocketOpenHandler* = proc(ws: WebSocket) {.closure.}
+  ## Handler invoked when a websocket connection closes.
   WebSocketCloseHandler* = proc(ws: WebSocket) {.closure.}
+  ## Handler invoked when a websocket queue drains.
   WebSocketDrainHandler* = proc(ws: WebSocket, bufferedBytes: int64) {.closure.}
+  ## Handler invoked when a websocket frame is dropped under backpressure.
   WebSocketDroppedHandler* = proc(ws: WebSocket, payloadBytes: int, isBinary: bool) {.closure.}
+  ## Handler invoked when websocket backpressure reaches the high-water mark.
   WebSocketHighWaterHandler* = proc(ws: WebSocket, bufferedBytes: int64, action: BackpressureHighWaterAction) {.closure.}
 
+  ## Callback invoked by a server timer.
   TimerCallback* = proc() {.closure.}
+  ## Callback invoked during server shutdown.
   ShutdownCallback* = proc() {.closure.}
 
+  ## Tunables controlling request limits, timeouts and websocket behavior.
   ServerOptions* = object
     maxBodySize*: int           # Max request body size in bytes (default: 10MB)
     maxHeaderBytes*: int        # Max request-line+header bytes (0 = unlimited)
@@ -2136,6 +2179,7 @@ proc recordSocketCloseOutcome(server: HttpServer, reason: string, ok: bool) {.in
 proc ensureHeadersPopulated*(req: HttpRequest) {.inline.}
 
 when defined(nimUwebsocketsTest):
+  ## Recorded mocked writev call with iovec count and total length.
   type TestWritevCall* = tuple[iovcnt: int, totalLength: int]
 
   var testInjectedWriteResults*: seq[int] = @[]
@@ -4193,10 +4237,18 @@ proc flushPendingResponses(sockData: ptr SocketData, s: UsSocketPtr) =
 
         var remaining = written
         var offset = 0
+        var partial = false
         while offset < includedCount:
           let idx = sockData.pendingPhysicalIndex(offset)
           let headerLen = sockData.pendingSlots[idx].header.len
           let currentSize = headerLen + sockData.pendingSlots[idx].body.len
+          if remaining < currentSize:
+            # Partial write: record only the bytes actually accepted and
+            # keep this slot (and all later ones) queued for the next flush.
+            if remaining > 0:
+              sockData.pendingSlots[idx].applyFixedWriteProgress(remaining, headerLen)
+            partial = true
+            break
           remaining -= currentSize
           sockData.pendingSlots[idx].applyFixedWriteProgress(currentSize, headerLen)
           let closeAfterWrite = sockData.pendingSlots[idx].closeAfterWrite
@@ -4211,6 +4263,10 @@ proc flushPendingResponses(sockData: ptr SocketData, s: UsSocketPtr) =
           inc offset
 
         sockData.advancePendingHead()
+        if partial and written <= 0:
+          # Send buffer could not accept anything; wait for a writable edge
+          # instead of re-attempting the same coalesced write in a loop.
+          return
         continue
 
     var wrote = 0'i64
@@ -5498,7 +5554,7 @@ proc spillBodySliceToFile(
     return false
   defer:
     discard close(fd)
-  writeAllFd(fd, unsafeAddr data[startPos], bytes)
+  result = writeAllFd(fd, unsafeAddr data[startPos], bytes)
 
 proc spillStringToFile(body: string, spillDir: string, outPath: var string): bool =
   if body.len == 0:
@@ -5508,7 +5564,7 @@ proc spillStringToFile(body: string, spillDir: string, outPath: var string): boo
     return false
   defer:
     discard close(fd)
-  writeAllFd(fd, unsafeAddr body[0], body.len)
+  result = writeAllFd(fd, unsafeAddr body[0], body.len)
 
 proc pathWithinTrustedSpillRoot(path: string, root: string): bool {.inline.} =
   if path.len == 0 or root.len == 0:
@@ -7514,7 +7570,10 @@ proc tryEndRaw*(
         if written > 0:
           acceptedLen += written
           slot[].updateTryEndProgress(int64(written))
-          remainingLen = 0
+          # bufferSocketWrite may accept only part of the chunk; keep the
+          # unsent tail for the queued path below instead of dropping it.
+          remainingPtr = cast[pointer](cast[uint](remainingPtr) + cast[uint](written))
+          remainingLen -= written
 
   if remainingLen > 0:
     var queuedChunk = newString(remainingLen)
@@ -8074,24 +8133,21 @@ proc hasDeflateTail(payload: string): bool {.inline.} =
     payload[n - 2] == char(0xFF) and
     payload[n - 1] == char(0xFF)
 
-var wsPerMessageDeflateCompressorReady {.threadvar.}: bool
-var wsPerMessageDeflateCompressor {.threadvar.}: libdeflate_gzip.Compressor
-
-proc ensureWsPerMessageDeflateCompressor() {.inline.} =
-  if not wsPerMessageDeflateCompressorReady:
-    wsPerMessageDeflateCompressor = libdeflate_gzip.newCompressor(1)
-    wsPerMessageDeflateCompressorReady = true
-
-proc compressWsPayload(payload: string): tuple[ok: bool, compressed: string] {.inline.} =
+proc compressWsPayload(payload: string): tuple[ok: bool, compressed: string] =
+  # Fresh compressor per message: the advertised server/client
+  # no_context_takeover negotiation requires no dictionary state to carry
+  # over between messages (or connections), so never reuse a compressor
+  # across compressWsPayload calls. The local compressor is destroyed
+  # when this proc returns.
   if payload.len == 0:
     return (true, "")
   try:
-    ensureWsPerMessageDeflateCompressor()
-    let bound = wsPerMessageDeflateCompressor.compressDeflateBound(payload.len) + 8
+    let compressor = libdeflate_gzip.newCompressor(1)
+    let bound = compressor.compressDeflateBound(payload.len) + 8
     if bound <= 0:
       return (false, "")
     result.compressed = newString(bound)
-    let written = wsPerMessageDeflateCompressor.compressDeflateSyncFlush(
+    let written = compressor.compressDeflateSyncFlush(
       unsafeAddr payload[0],
       payload.len,
       addr result.compressed[0],
@@ -8118,7 +8174,10 @@ proc decompressWsPayload(
   payload: string,
   maxOutputBytes: int
 ): tuple[ok: bool, plain: string, tooLarge: bool] {.inline.} =
-  let limit = min(payload.len * MaxWsCompressionRatio, max(0, maxOutputBytes))
+  let ratioLimit =
+    if payload.len > high(int) div MaxWsCompressionRatio: high(int)
+    else: payload.len * MaxWsCompressionRatio
+  let limit = min(ratioLimit, max(0, maxOutputBytes))
   if limit <= 0:
     return (false, "", true)
   if payload.len > limit:
@@ -8149,8 +8208,11 @@ proc decompressWsPayload(
     )
     if plain.len > limit:
       return (false, "", true)
-    if payload.len > 0 and plain.len div payload.len > MaxWsCompressionRatio:
-      return (false, "", true)
+    if payload.len > 0:
+      let ratioQuotient = plain.len div payload.len
+      if ratioQuotient > MaxWsCompressionRatio or
+         (ratioQuotient == MaxWsCompressionRatio and plain.len mod payload.len > 0):
+        return (false, "", true)
     result.ok = true
     result.plain = move(plain)
     result.tooLarge = false
@@ -8524,12 +8586,18 @@ proc flushWsQueuedFrames(sockData: ptr SocketData, s: UsSocketPtr) =
       (sockData.wsOutQueue.len - sockData.wsOutHead) > 1
     var targetBytes = 0
     var written = 0
+    var coalesceAttempted = false
     if canCoalesce:
       let maxCoalesceBytes = sockData.wsWriteCoalesceBytesFor()
       let maxCoalesceFrames = sockData.wsWriteCoalesceFramesFor()
       targetBytes = sockData.buildWsCoalescedChunk(maxCoalesceBytes, maxCoalesceFrames)
       if targetBytes > 0:
+        coalesceAttempted = true
         written = writeSocketChecked(ssl, s, sockData.wsCoalesceBuffer.cstring, targetBytes)
+    if coalesceAttempted and written <= 0:
+      # Coalesced write was rejected; do not retry the head frame singly in
+      # this flush. The next writable event re-drives the queued frames.
+      break
     if written <= 0:
       let frame = sockData.wsOutPalette[paletteIdx]
       let basePos = entry.frameOffset + sockData.wsOutPos
@@ -9093,9 +9161,12 @@ proc send*(
     return
   ctx.frames.add((data: data, binary: binary, bypassCompression: bypassCompression))
 
-## Queue multiple websocket writes inside the callback and flush them as one in-order batch
+## Queue multiple websocket writes inside the callback and flush them in-order.
+## Collapse contract: queued frames are merged into a single frame only when
+## every frame shares the same binary flag (hence opcode) and the same
+## bypassCompression flag, and compression is not bypassed. Heterogeneous
+## batches are emitted as one frame per queued send, preserving boundaries.
 proc cork*(ws: WebSocket, callback: proc(ctx: WebSocketCorkContext) {.closure.}): bool =
-  ## Queue multiple websocket writes and flush in-order as a single explicit batch.
   ## Returns false for invalid usage (nil/closed socket, nested cork, or callback error).
   ws.assertWebSocketLoopAffinity("ws.cork")
   if ws == nil or ws.socket == nil or not ws.isOpen or callback == nil:
@@ -9715,15 +9786,17 @@ proc sendWsCloseAndTerminate(sockData: ptr SocketData, s: UsSocketPtr, payload: 
   if s != nil and sockData.server != nil and sockData.hasFlag(SDF_PENDING_CLOSE) and sockData.wsQueueIsEmpty():
     us_socket_shutdown(sockData.server.ssl.toInt, s)
 
-from nim_utils/helpers/swar_group import swarUseSimd
-when swarUseSimd:
+from nim_utils/helpers/swar_group import swarUseSse2, swarUseNeon
+when swarUseSse2:
   import nimsimd/sse2
+when swarUseNeon:
+  import nimsimd/neon
 
 proc isAsciiOnly(data: string): bool {.inline.} =
   if data.len == 0:
     return true
   var i = 0
-  when swarUseSimd:
+  when swarUseSse2:
     let p = cast[uint](unsafeAddr data[0])
     while i + 32 <= data.len:
       let a = mm_loadu_si128(cast[ptr M128i](cast[pointer](p + uint(i))))
@@ -9734,6 +9807,17 @@ proc isAsciiOnly(data: string): bool {.inline.} =
     while i + 16 <= data.len:
       let v = mm_loadu_si128(cast[ptr M128i](cast[pointer](p + uint(i))))
       if mm_movemask_epi8(v) != 0:
+        return false
+      i += 16
+  elif swarUseNeon:
+    let p = cast[uint](unsafeAddr data[0])
+    while i + 32 <= data.len:
+      if vmaxvq_u8(vld1q_u8(cast[pointer](p + uint(i)))) >= 0x80'u8 or
+          vmaxvq_u8(vld1q_u8(cast[pointer](p + uint(i + 16)))) >= 0x80'u8:
+        return false
+      i += 32
+    while i + 16 <= data.len:
+      if vmaxvq_u8(vld1q_u8(cast[pointer](p + uint(i)))) >= 0x80'u8:
         return false
       i += 16
   else:
@@ -9755,7 +9839,7 @@ proc isAsciiOnlyBytes(data: openArray[byte], start: int, length: int): bool {.in
   if length == 0:
     return true
   var i = 0
-  when swarUseSimd:
+  when swarUseSse2:
     let p = cast[uint](unsafeAddr data[start])
     while i + 32 <= length:
       let a = mm_loadu_si128(cast[ptr M128i](cast[pointer](p + uint(i))))
@@ -9766,6 +9850,17 @@ proc isAsciiOnlyBytes(data: openArray[byte], start: int, length: int): bool {.in
     while i + 16 <= length:
       let v = mm_loadu_si128(cast[ptr M128i](cast[pointer](p + uint(i))))
       if mm_movemask_epi8(v) != 0:
+        return false
+      i += 16
+  elif swarUseNeon:
+    let p = cast[uint](unsafeAddr data[start])
+    while i + 32 <= length:
+      if vmaxvq_u8(vld1q_u8(cast[pointer](p + uint(i)))) >= 0x80'u8 or
+          vmaxvq_u8(vld1q_u8(cast[pointer](p + uint(i + 16)))) >= 0x80'u8:
+        return false
+      i += 32
+    while i + 16 <= length:
+      if vmaxvq_u8(vld1q_u8(cast[pointer](p + uint(i)))) >= 0x80'u8:
         return false
       i += 16
   else:
@@ -10610,6 +10705,10 @@ const WsReadBufferSize = 256
 proc optimizeForWebSocket(sockData: ptr SocketData, s: UsSocketPtr) {.inline.} =
   if sockData == nil:
     return
+  for i in 0 ..< sockData.pendingSlots.len:
+    if i < sockData.pendingUsed.len and sockData.pendingUsed[i]:
+      var queued = sockData.pendingSlots[i]
+      queued.closeQueuedFile()
   sockData.pendingSlots.setLen(0)
   sockData.pendingUsed.setLen(0)
   sockData.pendingStart = 0
@@ -11393,6 +11492,8 @@ proc releaseHttpResponse*(res: HttpResponse) {.inline.} =
     res.tryEndOffset = 0'u64
     res.tryEndQueued = 0'u64
     res.tryEndTotal = 0'u64
+    res.captureForward = nil
+    res.captureBypassCache = false
     if res.capturedHeader.len > 0: res.capturedHeader.setLen(0)
     if res.capturedBody.len > 0: res.capturedBody.setLen(0)
     if res.capturedRaw.len > 0: res.capturedRaw.setLen(0)
@@ -12918,6 +13019,7 @@ proc onSocketDataImpl(s: UsSocketPtr, data: cstring, length: cint): UsSocketPtr 
         if not wsValidation.ok:
           let reject = buildSimpleResponse(wsValidation.statusCode, wsValidation.reason, wsValidation.extraHeaders)
           res.sendPreparedResponse(reject, "", true)
+          releaseHttpResponse(res)
           break
         if server.wsUpgradeValidateHandler != nil:
           var allowed = false
@@ -12929,6 +13031,7 @@ proc onSocketDataImpl(s: UsSocketPtr, data: cstring, length: cint): UsSocketPtr 
           if not allowed:
             let reject = buildSimpleResponse(403, "Forbidden")
             res.sendPreparedResponse(reject, "", true)
+            releaseHttpResponse(res)
             break
         let ws = upgradeToWebSocket(req, res)
         if ws != nil:
@@ -12974,9 +13077,10 @@ proc onSocketDataImpl(s: UsSocketPtr, data: cstring, length: cint): UsSocketPtr 
           flushSendBuffer(sockData, ssl, s)
           if sockData.buffer.len > 0:
             handleWebSocketData(sockData, s)
+          releaseHttpResponse(res)
           return s
 
-      if req.hasHeaderFlag(HfUpgrade) and req.headers != nil:
+      if req.hasHeaderFlag(HfUpgrade):
         let upgradeVal = req.upgradeHeader
         if upgradeVal.len == 3 and
            (upgradeVal[0] == 'h' or upgradeVal[0] == 'H') and
@@ -12985,6 +13089,7 @@ proc onSocketDataImpl(s: UsSocketPtr, data: cstring, length: cint): UsSocketPtr 
           inc server.metricsParserErrors
           discard writeSocketChecked(ssl, s, NotImplementedResponse.cstring, NotImplementedResponse.len)
           sockData.setFlag(SDF_PENDING_CLOSE)
+          releaseHttpResponse(res)
           return s
 
       if req.hasHeaderFlag(HfExpect) and server.options.expectContinueMode == ecmAllow100Continue:
@@ -13006,6 +13111,7 @@ proc onSocketDataImpl(s: UsSocketPtr, data: cstring, length: cint): UsSocketPtr 
               "",
               true
             )
+          releaseHttpResponse(res)
           break
       elif server.handler != nil:
         try:
@@ -13020,6 +13126,7 @@ proc onSocketDataImpl(s: UsSocketPtr, data: cstring, length: cint): UsSocketPtr 
               "",
               true
             )
+          releaseHttpResponse(res)
           break
         except Defect as defect:
           server.emitServerPanic("httpHandler_defect", defect.msg)
@@ -13031,6 +13138,7 @@ proc onSocketDataImpl(s: UsSocketPtr, data: cstring, length: cint): UsSocketPtr 
               "",
               true
             )
+          releaseHttpResponse(res)
           break
 
       # If response not ended, end it now (when autoEnd is enabled).

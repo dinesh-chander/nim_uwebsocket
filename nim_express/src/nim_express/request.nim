@@ -788,7 +788,13 @@ proc parseStrictInt(raw: string, value: var int): bool {.inline.} =
   if raw.len == 0:
     return false
   var parsed = 0
-  let consumed = parseInt(raw, parsed)
+  # parseInt raises ValueError on overflow; treat it as invalid input
+  # (callers map false to a 400 CoercionResult) instead of propagating a 500.
+  var consumed = 0
+  try:
+    consumed = parseInt(raw, parsed)
+  except ValueError:
+    return false
   if consumed != raw.len:
     return false
   value = parsed

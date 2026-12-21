@@ -35,6 +35,7 @@ type
     enableOnMethods*: set[HttpMethod]
     skipPrecompressedMimes*: bool  ## Skip compression for already-compressed MIME types.
 
+  ## Configuration options for the compression policy middleware.
   CompressionPolicyOptions* = object
     enabled*: bool
     minBytes*: int

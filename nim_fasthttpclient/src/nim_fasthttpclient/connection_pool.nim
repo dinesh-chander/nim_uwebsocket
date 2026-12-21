@@ -114,6 +114,11 @@ proc cleanup*(pool: var ConnectionPool): seq[ptr PooledConnection] =
     var i = conns[].len - 1
     while i >= 0:
       let conn = conns[][i]
+      # Closed/closing connections are always evicted, even with pending
+      # callbacks: the caller completes those callbacks (see
+      # cleanupIdleConnections) before closing or destroying the conn, so
+      # a dead connection can never linger in the pool. Idle eviction
+      # still requires no pending work.
       let hasPending =
         conn.pendingCallbacks.len > 0 or
         (conn.isHttp2 and conn.h2Streams.len > 0)
@@ -121,7 +126,7 @@ proc cleanup*(pool: var ConnectionPool): seq[ptr PooledConnection] =
       let isIdle =
         conn.state == csOpen and
         not hasPending
-      if (isClosed and not hasPending) or
+      if isClosed or
          (isIdle and (now - conn.lastUsed) >= pool.idleTimeoutSec):
         result.add(conn)
         conn.state = csClosed

@@ -5,6 +5,7 @@ import std/[asyncdispatch, strutils, monotimes, atomics, sysrand]
 import common
 
 type
+  ## ``OtelSpanContext`` type used by the middleware.
   OtelSpanContext* = object
     traceId*: string
     spanId*: string
@@ -13,10 +14,14 @@ type
     sampled*: bool
     operation*: string
 
+  ## Closure type ``OpenTelemetryStartHook``.
   OpenTelemetryStartHook* = proc(req: Req, span: OtelSpanContext) {.closure.}
+  ## Closure type ``OpenTelemetryEndHook``.
   OpenTelemetryEndHook* = proc(req: Req, res: Res, span: OtelSpanContext, durationMicros: int64) {.closure.}
+  ## Closure type ``OpenTelemetryHookErrorHook``.
   OpenTelemetryHookErrorHook* = proc(phase: string, err: ref CatchableError) {.closure.}
 
+  ## Configuration options for the open telemetry middleware.
   OpenTelemetryOptions* = object
     operationName*: string
     includeServerTiming*: bool

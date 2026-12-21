@@ -39,12 +39,14 @@ type
   ## drain times out.
   ShutdownHook* = proc() {.closure, gcsafe.}
 
+  ## Configuration options for the graceful shutdown middleware.
   GracefulShutdownOptions* = object
     drainTimeoutMs*: int
     healthPath*: string
     shutdownHooks*: seq[ShutdownHook]
     forceExitOnTimeout*: bool
 
+  ## Mutable state for the ``GracefulShutdownState`` middleware.
   GracefulShutdownState* = ref object
     shuttingDown: Atomic[int64]
     inflight: Atomic[int64]

@@ -1,9 +1,12 @@
 ## Decode-routing predicates for the pure-Nim direct engine.
 ##
-## Historically this module also routed borrowed-string shapes through a
-## simdjson C++ backend; that backend was removed. All decoding now runs on
-## the pure-Nim direct engine, and borrowed shapes simply get zero-copy
-## string views from it.
+## This module contains no SIMD code despite its name: historically it also
+## routed borrowed-string shapes through a simdjson C++ backend, which was
+## removed. All decoding now runs on the pure-Nim direct engine, and
+## borrowed shapes simply get zero-copy string views from it. The SIMD
+## scanning kernels live in `direct_engine` (SSE2 on amd64, NEON on arm64,
+## SWAR fallback) and are selected there, not here. The name is retained
+## for API compatibility.
 
 import macros
 

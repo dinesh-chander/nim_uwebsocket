@@ -167,9 +167,25 @@ proc testNoQuadraticChunkedRescan() =
   check(growth <= 4.0, "rescan: work per byte stays constant as chunks grow (linear)")
   echo "no quadratic chunked rescan: OK"
 
+proc testOversizedChunkSizeLine() =
+  # A chunk-size line over 64 bytes must be a parse error, whether the
+  # CRLF arrives or the partial line already exceeds the cap.
+  var parser = initHttp1Parser()
+  var consumed = 0
+  let longLine = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" &
+                 repeat("f", 65) & "\r\n"
+  check(parser.feedData(longLine, consumed), "oversized chunk-size line finalizes")
+  check(parser.state == psError, "oversized chunk-size line is psError")
+  parser = initHttp1Parser()
+  discard parser.feedData("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", consumed)
+  check(parser.feedData(repeat("a", 65), consumed), "partial oversized chunk-size line finalizes")
+  check(parser.state == psError, "partial oversized chunk-size line is psError")
+  echo "oversized chunk-size line rejected: OK"
+
 testChunkedEquivalence()
 testTrailersEquivalence()
 testNoQuadraticChunkedRescan()
+testOversizedChunkSizeLine()
 
 echo ""
 echo "passed=", passed, " failed=", failed

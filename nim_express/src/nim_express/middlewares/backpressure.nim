@@ -5,8 +5,10 @@ import std/[asyncdispatch, times, atomics, envVars]
 import common
 
 type
+  ## Closure type ``LoadMetricsHook``.
   LoadMetricsHook* = proc(): tuple[shouldShed: bool, retryAfterSeconds: int] {.closure.}
 
+  ## Configuration options for the backpressure middleware.
   BackpressureOptions* = object
     maxConnections*: int
     maxPendingResponses*: int
@@ -14,6 +16,7 @@ type
     retryAfterSeconds*: int
     loadMetricsHook*: LoadMetricsHook
 
+  ## Mutable state for the ``BackpressureState`` middleware.
   BackpressureState* = ref object
     activeConnections: Atomic[int64]
     # Tracks the same value as `activeConnections` (incremented/decremented

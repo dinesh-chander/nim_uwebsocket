@@ -3,16 +3,26 @@ import checksums/sha1
 import types
 import validation
 
-# Optional SSE2 WebSocket payload mask/unmask (nimsimd): XOR 16 payload bytes per
-# vector against the repeating 4-byte mask key. Portable scalar fallback (and the
-# default under -d:nimWsFramePortable).
+# Optional SIMD WebSocket payload mask/unmask (nimsimd): XOR 16 payload
+# bytes per vector against the repeating 4-byte mask key. Portable scalar
+# fallback (and the default under -d:nimWsFramePortable). Gates key off the
+# target CPU, not hostCPU; i386 is excluded because SSE2 is not baseline.
 const wsFrameUseSse2* =
-  (hostCPU == "amd64" or hostCPU == "i386") and
+  defined(amd64) and
+  (defined(gcc) or defined(clang)) and
+  not defined(js) and not defined(nimWsFramePortable) and not defined(vcc)
+
+## True when the NEON WebSocket mask path is compiled in on arm64.
+const wsFrameUseNeon* =
+  (defined(arm64) or defined(aarch64)) and
   (defined(gcc) or defined(clang)) and
   not defined(js) and not defined(nimWsFramePortable)
 
 when wsFrameUseSse2:
   import nimsimd/sse2
+
+when wsFrameUseNeon:
+  import nimsimd/neon
 
 proc fillWsRandom(buf: var openArray[byte]) {.inline.} =
   if not urandom(buf):
@@ -20,7 +30,9 @@ proc fillWsRandom(buf: var openArray[byte]) {.inline.} =
 
 proc applyWsMask*(buf: ptr byte, n: int, key: array[4, byte]) {.inline.} =
   ## XOR `buf[0..n)` in place with the repeating 4-byte WebSocket mask key.
-  ## SSE2 (nimsimd) processes 16 bytes per vector; a scalar tail handles the rest.
+  ## SIMD (nimsimd SSE2 on amd64, NEON on arm64) processes 16 bytes per
+  ## vector; a scalar tail handles the rest. Vector chunks are 16-aligned
+  ## steps, so the tail keeps the original `i mod 4` phase.
   let p = cast[ptr byte](buf)
   when wsFrameUseSse2:
     var k16: array[16, byte]
@@ -35,6 +47,23 @@ proc applyWsMask*(buf: ptr byte, n: int, key: array[4, byte]) {.inline.} =
       let off = cast[uint](p) + uint(i)
       let v = mm_loadu_si128(cast[ptr uint64](off))
       mm_storeu_si128(cast[ptr uint64](off), mm_xor_si128(v, vk))
+      i += 16
+    while i < n:
+      let q = cast[ptr byte](cast[uint](p) + uint(i))
+      q[] = q[] xor key[i mod 4]
+      inc i
+  elif wsFrameUseNeon:
+    var k16: array[16, byte]
+    for r in 0 .. 3:
+      k16[r*4+0] = key[0]
+      k16[r*4+1] = key[1]
+      k16[r*4+2] = key[2]
+      k16[r*4+3] = key[3]
+    let vk = vld1q_u8(unsafeAddr k16[0])
+    var i = 0
+    while i + 16 <= n:
+      let off = cast[uint](p) + uint(i)
+      vst1q_u8(cast[pointer](off), veorq_u8(vld1q_u8(cast[pointer](off)), vk))
       i += 16
     while i < n:
       let q = cast[ptr byte](cast[uint](p) + uint(i))

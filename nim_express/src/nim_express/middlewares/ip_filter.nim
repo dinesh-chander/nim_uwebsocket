@@ -4,12 +4,14 @@ import std/[asyncdispatch, strutils, parseutils]
 import common
 
 type
+  ## ``CidrEntry`` type used by the middleware.
   CidrEntry* = object
     addrBytes*: array[16, uint8]
     prefixLen*: int
     isV6*: bool
     isValid*: bool
 
+  ## Configuration options for the ip filter middleware.
   IpFilterOptions* = object
     allowlist*: seq[string]
     denylist*: seq[string]

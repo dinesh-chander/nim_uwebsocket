@@ -6,14 +6,19 @@ import nim_utils/helpers/simd_str
 from logger import sanitizeLogField
 
 const
+  ## ``DefaultProxyMaxRequestBytes`` type used by the middleware.
   DefaultProxyMaxRequestBytes* = 8 * 1024 * 1024
+  ## ``DefaultProxyMaxResponseBytes`` type used by the middleware.
   DefaultProxyMaxResponseBytes* = 16 * 1024 * 1024
 
 type
+  ## Closure type ``ProxyTargetResolver``.
   ProxyTargetResolver* = proc(req: Req): string {.closure.}
 
+  ## Closure type ``ProxyPathRewriter``.
   ProxyPathRewriter* = proc(path: string): string {.closure.}
 
+  ## Configuration options for the proxy middleware.
   ProxyOptions* = object
     target*: string
     targetResolver*: ProxyTargetResolver

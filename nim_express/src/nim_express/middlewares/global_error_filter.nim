@@ -15,6 +15,7 @@ proc safeStderrWrite(msg: string) =
     discard
 
 type
+  ## Closure type ``ExceptionFilterProc``.
   ExceptionFilterProc* = proc(err: ref Exception, req: Req, res: Res): bool {.closure.}
     ## Exception filter handler. Returns true when the filter claims the error.
     ## A handler returning true MUST have written and finalized the response
@@ -23,12 +24,14 @@ type
     ## claim signal because a write can be dropped as a late write (disconnected
     ## client) while still leaving the handler's chosen status authoritative.
 
+  ## ``ExceptionFilter`` type used by the middleware.
   ExceptionFilter* = object
     name*: string
     priority*: int  ## Higher priority values are evaluated first (default 0).
     exceptionType*: string
     handler*: ExceptionFilterProc
 
+  ## Configuration options for the global error filter middleware.
   GlobalErrorFilterOptions* = object
     filters*: seq[ExceptionFilter]
     fallbackStatusCode*: int
@@ -164,7 +167,13 @@ proc globalErrorFilter*(
       if res.finished:
         return
 
+      # Dispatch on exceptionType first: a filter declaring a type only
+      # runs for that exception name, so a higher-priority filter for a
+      # different type cannot shadow KeyError/JsonParsingError handlers.
+      # Filters with an empty exceptionType stay generic and run for all.
       for filter in sorted:
+        if filter.exceptionType.len > 0 and filter.exceptionType != $e.name:
+          continue
         if filter.handler != nil:
           try:
             let handled = filter.handler(e, req, res)

@@ -66,15 +66,15 @@ app.postAsync("/api/data") do (req: Request, res: Response) {.async.}:
 
 # Threadpool offload demo: run blocking CPU work outside the event-loop thread
 app.getAsync("/offload") do (req: Request, res: Response) {.async.}:
-  let rawN = req.queryParam("n", "15000000")
+  const MaxOffloadIterations = 100_000_000
   var iterations = 15_000_000
   try:
-    iterations = parseInt(rawN)
+    iterations = parseInt(req.queryParam("n", "15000000"))
   except ValueError:
-    discard
-
-  if iterations < 1:
-    iterations = 1
+    iterations = -1
+  if iterations < 1 or iterations > MaxOffloadIterations:
+    res.badRequest("n must be an integer in 1.." & $MaxOffloadIterations)
+    return
 
   let started = epochTime()
   let checksum = await runOffload(blockingCpuWork(iterations))

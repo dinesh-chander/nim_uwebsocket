@@ -10,6 +10,7 @@ const
   DefaultWorkers = 0
   RateLimitWindow = 60
   RateLimitMaxRequests = 1000
+  MaxRateLimitEntries = 4096
 
 proc parseEnvIntOr(key: string, default: int): int =
   let raw = getEnv(key, "")
@@ -36,6 +37,9 @@ type
     success: bool
     error {.jsonSafe.}: string
     code: int
+
+  EchoResponse = object
+    echo: string
 
   HealthResponse = object
     status {.jsonSafe.}: string
@@ -85,13 +89,24 @@ proc checkRateLimit(clientIp: string): bool =
     entry.count += 1
     rateLimitTable[clientIp] = entry
     return true
+  if rateLimitTable.len >= MaxRateLimitEntries:
+    # Bound memory: drop expired windows, then fail closed if still full.
+    var expired: seq[string] = @[]
+    for key, entry in rateLimitTable.pairs():
+      if now - entry.windowStart >= RateLimitWindow:
+        expired.add(key)
+    for key in expired:
+      rateLimitTable.del(key)
+    if rateLimitTable.len >= MaxRateLimitEntries:
+      return false
   rateLimitTable[clientIp] = RateLimitEntry(count: 1, windowStart: now)
   true
 
 proc rateLimitMiddleware(): AsyncMiddleware =
   result = proc(req: Request, res: Response, next: NextProc): Future[void] {.async.} =
     req.bindHeaders()
-    let clientIp = req.headers.getOrDefault("x-forwarded-for", "unknown")
+    # Peer IP only: X-Forwarded-For is client-spoofable without a trusted proxy.
+    let clientIp = if req.native.remoteIp.len > 0: req.native.remoteIp else: "unknown"
     if not checkRateLimit(clientIp):
       discard rateLimitRejects.fetchAdd(1, moRelaxed)
       res.native.applyStatusCode(429)
@@ -253,7 +268,9 @@ proc createApp(): ExpressApp {.gcsafe.} =
     discard requestCounter.fetchAdd(1, moRelaxed)
     req.bindQuery()
     let msg = req.query.getOrDefault("msg", "hello")
-    res.native.json("{\"echo\":\"" & msg & "\"}")
+    let resp = EchoResponse(echo: msg)
+    serializeDirectInto(jsonBuf, resp)
+    res.native.json(jsonBuf)
 
   app.onError proc(err: ref Exception, req: Request, res: Response): Future[void] {.async.} =
     let errResp = ErrorResponse(success: false, error: "internal server error", code: 500)
