@@ -7,6 +7,7 @@ when compileOption("threads"):
 {.compile: "logger_simd.c".}
 proc log_json_escape(src: ptr byte, len: csize_t, dst: ptr byte): csize_t {.importc, cdecl.}
 proc log_needs_escape(src: ptr byte, len: csize_t): cint {.importc, cdecl.}
+proc log_has_marker(src: ptr byte, len: csize_t): cint {.importc, cdecl.}
 
 var sigpipeState {.global.}: Atomic[int]
 
@@ -433,6 +434,10 @@ proc flushBeforeWorstCaseEntry(logger: AsyncLogger, fb: var FlushBuf) {.inline.}
     flushBuffered(logger, fb)
 
 proc hasLogMarkerBytes(src: string, srcLen: int): bool {.inline.} =
+  # Separators are the contiguous range 0x1D..0x1F; the C helper tests
+  # 16-byte lanes (SSE2/NEON) for spans >= 16 and stays scalar below.
+  if srcLen >= 16:
+    return log_has_marker(cast[ptr byte](unsafeAddr src[0]), csize_t(srcLen)) != 0
   var i = 0
   while i < srcLen:
     let c = src[i]

@@ -301,6 +301,10 @@ proc hpackEncodeInt*(buf: var string, value: int, prefix: int, prefixByte: uint8
     buf.add char(v)
 
 ## Decodes a HPACK variable-length integer from the data, advancing the position past it.
+# SIMD audit: no win. Continuation bytes are consumed one at a time
+# with a shift-and-add chain (at most ~5 bytes before the overflow
+# guard fires); there is no independent span to vectorize and the
+# accumulation is inherently sequential.
 proc hpackDecodeInt*(data: openArray[byte], pos: var int, prefix: int): int =
   if pos >= data.len:
     raise newException(HpackError, "unexpected end of HPACK data")
@@ -347,6 +351,9 @@ proc huffmanEncodeStr*(src: string): string =
   huffmanEncode(cast[seq[byte]](src), result)
 
 ## Returns the byte length of the Huffman encoding of the input without performing the encoding.
+# SIMD audit: no win. Each byte needs a data-dependent table lookup
+# of its code length; header strings are short and a shuffle/gather
+# version would not pay its setup cost.
 proc huffmanEncodedLen*(src: openArray[byte]): int =
   var bits = 0
   for b in src:
@@ -382,6 +389,11 @@ const HuffmanTreeData: tuple[nodes: array[HuffmanTreeMaxNodes, HuffmanNode], cou
 const HuffmanMaxDecodedLen* = 65536
 
 ## Decodes HPACK Huffman-encoded bytes into the buffer, validating the code stream and padding.
+# SIMD audit: no win. Decoding walks the Huffman tree one bit at a
+# time; the next node depends on the previous bit, so there is no
+# independent span to vectorize. A peasant/9-bit lookup table would
+# be an algorithmic change, not vectorization, and is out of scope.
+# Static-table lookups are direct index access and stay scalar.
 proc huffmanDecode*(data: openArray[byte], buf: var string) =
   if data.len == 0:
     return

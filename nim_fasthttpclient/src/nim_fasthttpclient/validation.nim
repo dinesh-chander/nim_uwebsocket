@@ -1,3 +1,99 @@
+# Optional SIMD byte-set scans (nimsimd) for the validators below:
+# full 16-byte chunks are tested vectorially and the scalar tail
+# (fewer than 16 bytes) keeps the original per-byte predicate, so
+# results are identical on every backend. Gates key off the target
+# CPU, not hostCPU; i386 is excluded because SSE2 is not baseline.
+const validationUseSse2* =
+  defined(amd64) and
+  (defined(gcc) or defined(clang)) and
+  not defined(js) and not defined(nimValidationPortable) and not defined(vcc)
+
+## True when the NEON validation scan is compiled in on arm64.
+const validationUseNeon* =
+  (defined(arm64) or defined(aarch64)) and
+  (defined(gcc) or defined(clang)) and
+  not defined(js) and not defined(nimValidationPortable)
+
+when validationUseSse2:
+  import nimsimd/sse2
+
+when validationUseNeon:
+  import nimsimd/neon
+
+type
+  BadByteKind = enum
+    bkCrlfOrNul, bkNull, bkHeaderValue, bkPath, bkHostForbidden
+
+proc simdHasBadByte(p: pointer, len: int, kind: BadByteKind): bool {.inline.} =
+  # Scans only full 16-byte chunks of the `len` bytes at `p`; callers
+  # scan the remaining tail scalarly. Returns true on the first chunk
+  # containing a byte the corresponding predicate rejects.
+  when validationUseSse2:
+    var i = 0
+    while i + 16 <= len:
+      let v = mm_loadu_si128(cast[pointer](cast[uint](p) + uint(i)))
+      var bad: M128i
+      case kind
+      of bkCrlfOrNul:
+        bad = mm_or_si128(mm_or_si128(mm_cmpeq_epi8(v, mm_set1_epi8(13'u8)),
+                                      mm_cmpeq_epi8(v, mm_set1_epi8(10'u8))),
+                          mm_cmpeq_epi8(v, mm_set1_epi8(0'u8)))
+      of bkNull:
+        bad = mm_cmpeq_epi8(v, mm_set1_epi8(0'u8))
+      of bkHeaderValue:
+        # Bad iff b <= 0x1F except tab; 0x7F and bytes >= 0x80 are
+        # valid here (unlike the server header-value table).
+        let low = mm_cmpeq_epi8(mm_min_epu8(v, mm_set1_epi8(0x1F'u8)), v)
+        bad = mm_andnot_si128(mm_cmpeq_epi8(v, mm_set1_epi8(9'u8)), low)
+      of bkPath:
+        # Bad iff b <= 0x20, b == 0x7F, or b == '#'.
+        let low = mm_cmpeq_epi8(mm_min_epu8(v, mm_set1_epi8(0x20'u8)), v)
+        bad = mm_or_si128(mm_or_si128(low, mm_cmpeq_epi8(v, mm_set1_epi8(0x7F'u8))),
+                          mm_cmpeq_epi8(v, mm_set1_epi8(byte('#'))))
+      of bkHostForbidden:
+        # Bad iff b <= 0x20, b >= 0x7F, or one of / \ @ : [ ] ? #.
+        let low = mm_cmpeq_epi8(mm_min_epu8(v, mm_set1_epi8(0x20'u8)), v)
+        let high = mm_xor_si128(mm_cmpeq_epi8(mm_min_epu8(v, mm_set1_epi8(0x7E'u8)), v),
+                                mm_set1_epi8(0xFF'u8))
+        bad = mm_or_si128(low, high)
+        for needle in [byte('/'), byte('\\'), byte('@'), byte(':'), byte('['),
+                       byte(']'), byte('?'), byte('#')]:
+          bad = mm_or_si128(bad, mm_cmpeq_epi8(v, mm_set1_epi8(needle)))
+      if mm_movemask_epi8(bad) != 0:
+        return true
+      i += 16
+    false
+  elif validationUseNeon:
+    var i = 0
+    while i + 16 <= len:
+      let v = vld1q_u8(cast[pointer](cast[uint](p) + uint(i)))
+      var bad: uint8x16
+      case kind
+      of bkCrlfOrNul:
+        bad = vorrq_u8(vorrq_u8(vceqq_u8(v, vdupq_n_u8(13'u8)),
+                                vceqq_u8(v, vdupq_n_u8(10'u8))),
+                       vceqq_u8(v, vdupq_n_u8(0'u8)))
+      of bkNull:
+        bad = vceqq_u8(v, vdupq_n_u8(0'u8))
+      of bkHeaderValue:
+        bad = vbicq_u8(vcltq_u8(v, vdupq_n_u8(0x20'u8)), vceqq_u8(v, vdupq_n_u8(9'u8)))
+      of bkPath:
+        bad = vorrq_u8(vorrq_u8(vcltq_u8(v, vdupq_n_u8(0x21'u8)),
+                                vceqq_u8(v, vdupq_n_u8(0x7F'u8))),
+                       vceqq_u8(v, vdupq_n_u8(byte('#'))))
+      of bkHostForbidden:
+        bad = vorrq_u8(vcltq_u8(v, vdupq_n_u8(0x21'u8)),
+                       vmvnq_u8(vcltq_u8(v, vdupq_n_u8(0x7F'u8))))
+        for needle in [byte('/'), byte('\\'), byte('@'), byte(':'), byte('['),
+                       byte(']'), byte('?'), byte('#')]:
+          bad = vorrq_u8(bad, vceqq_u8(v, vdupq_n_u8(needle)))
+      if vmaxvq_u8(bad) != 0:
+        return true
+      i += 16
+    false
+  else:
+    false
+
 const MaxChunkSize* = 16 * 1024 * 1024
 const MaxContentLengthVal* = 256 * 1024 * 1024
 const MaxH2FrameSizeVal* = 16777215'u32
@@ -6,17 +102,33 @@ const MaxHeaderValueLen* = 64 * 1024
 
 ## Returns true if the string contains a CR, LF, or NUL byte.
 proc containsCRLF*(s: string): bool {.inline.} =
-  for c in s:
-    if c == '\r' or c == '\n' or c == '\0':
+  when validationUseSse2 or validationUseNeon:
+    if s.len >= 16 and simdHasBadByte(unsafeAddr s[0], s.len, bkCrlfOrNul):
       return true
-  false
+    for i in (if s.len >= 16: (s.len div 16) * 16 else: 0) ..< s.len:
+      if s[i] == '\r' or s[i] == '\n' or s[i] == '\0':
+        return true
+    false
+  else:
+    for c in s:
+      if c == '\r' or c == '\n' or c == '\0':
+        return true
+    false
 
 ## Returns true if the string contains an embedded NUL byte.
 proc containsNullByte*(s: string): bool {.inline.} =
-  for c in s:
-    if c == '\0':
+  when validationUseSse2 or validationUseNeon:
+    if s.len >= 16 and simdHasBadByte(unsafeAddr s[0], s.len, bkNull):
       return true
-  false
+    for i in (if s.len >= 16: (s.len div 16) * 16 else: 0) ..< s.len:
+      if s[i] == '\0':
+        return true
+    false
+  else:
+    for c in s:
+      if c == '\0':
+        return true
+    false
 
 proc isHeaderTokenChar(c: char): bool {.inline.} =
   (c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z') or
@@ -38,17 +150,35 @@ proc isValidHeaderName*(name: string): bool {.inline.} =
 proc isValidHeaderValue*(value: string): bool {.inline.} =
   if value.len > MaxHeaderValueLen:
     return false
-  for c in value:
-    if c == '\r' or c == '\n' or c == '\0':
+  when validationUseSse2 or validationUseNeon:
+    if value.len >= 16 and simdHasBadByte(unsafeAddr value[0], value.len, bkHeaderValue):
       return false
-    if c < ' ' and c != '\t':
-      return false
-  true
+    for i in (if value.len >= 16: (value.len div 16) * 16 else: 0) ..< value.len:
+      let c = value[i]
+      if c == '\r' or c == '\n' or c == '\0':
+        return false
+      if c < ' ' and c != '\t':
+        return false
+    true
+  else:
+    for c in value:
+      if c == '\r' or c == '\n' or c == '\0':
+        return false
+      if c < ' ' and c != '\t':
+        return false
+    true
 
 ## Returns true if the string is a syntactically valid DNS host name.
 proc isValidHost*(host: string): bool {.inline.} =
   if host.len == 0 or host.len > 253:
     return false
+  # Fast reject pre-scan only: every byte in the forbidden set makes the
+  # stateful parser below return false regardless of position, so a
+  # vector hit is safe to reject early; a clean scan falls through to
+  # the unchanged parser (label, hyphen and length rules stay scalar).
+  when validationUseSse2 or validationUseNeon:
+    if host.len >= 16 and simdHasBadByte(unsafeAddr host[0], host.len, bkHostForbidden):
+      return false
   var labelLen = 0
   var lastWasDot = false
   var labelStart = true
@@ -86,10 +216,18 @@ proc isValidHost*(host: string): bool {.inline.} =
 proc isValidPath*(path: string): bool {.inline.} =
   if path.len == 0 or path[0] != '/':
     return false
-  for c in path:
-    if c <= ' ' or c == '\x7f' or c == '#':
+  when validationUseSse2 or validationUseNeon:
+    if path.len >= 16 and simdHasBadByte(unsafeAddr path[0], path.len, bkPath):
       return false
-  true
+    for i in (if path.len >= 16: (path.len div 16) * 16 else: 0) ..< path.len:
+      if path[i] <= ' ' or path[i] == '\x7f' or path[i] == '#':
+        return false
+    true
+  else:
+    for c in path:
+      if c <= ' ' or c == '\x7f' or c == '#':
+        return false
+    true
 
 ## Returns true if the scheme is http or https.
 proc isValidUrlScheme*(scheme: string): bool {.inline.} =

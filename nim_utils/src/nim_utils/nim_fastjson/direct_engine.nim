@@ -746,6 +746,31 @@ proc skipJsonObject(s: string, i: var int) =
       return
     expectChar(s, i, ',')
 
+proc advanceDigitRun(s: string, i: var int) {.inline.} =
+  ## Advance `i` past a run of ASCII digits. Vector lanes test the
+  ## `0x30..0x39` range for 16 bytes at a time (SSE2/NEON); a chunk
+  ## containing a non-digit breaks to the exact scalar tail. Only used
+  ## by `skipJsonNumber`, where the scan is pure (no conversion), so the
+  ## vector prologue only pays when the digit run is long.
+  when fastjsonScanUseSse2:
+    while i + 16 <= s.len:
+      let d = mm_loadu_si128(cast[ptr uint64](unsafeAddr s[i]))
+      let digits = mm_and_si128(mm_cmpeq_epi8(mm_min_epu8(d, mm_set1_epi8(0x39.uint8)), d),
+                                mm_cmpeq_epi8(mm_max_epu8(d, mm_set1_epi8(0x30.uint8)), d))
+      if mm_movemask_epi8(digits) != 0xFFFF:
+        break
+      i += 16
+  elif fastjsonScanUseNeon:
+    while i + 16 <= s.len:
+      let d = vld1q_u8(unsafeAddr s[i])
+      let bad = vorrq_u8(vcltq_u8(d, vdupq_n_u8(0x30'u8)),
+                         vcltq_u8(vdupq_n_u8(0x3A'u8), d))
+      if vmaxvq_u8(bad) != 0:
+        break
+      i += 16
+  while i < s.len and s[i] in {'0'..'9'}:
+    inc i
+
 proc skipJsonNumber(s: string, i: var int) =
   eatSpace(s, i)
   let start = i
@@ -758,13 +783,11 @@ proc skipJsonNumber(s: string, i: var int) =
     if i < s.len and s[i] in {'0'..'9'}:
       jsonError("leading zeros not allowed in JSON numbers", i)
   else:
-    while i < s.len and s[i] in {'0'..'9'}:
-      inc i
+    advanceDigitRun(s, i)
   if i < s.len and s[i] == '.':
     inc i
     let fracStart = i
-    while i < s.len and s[i] in {'0'..'9'}:
-      inc i
+    advanceDigitRun(s, i)
     if i == fracStart:
       jsonError("fraction part must have at least one digit", i)
   if i < s.len and (s[i] == 'e' or s[i] == 'E'):
@@ -772,8 +795,7 @@ proc skipJsonNumber(s: string, i: var int) =
     if i < s.len and (s[i] == '+' or s[i] == '-'):
       inc i
     let expStart = i
-    while i < s.len and s[i] in {'0'..'9'}:
-      inc i
+    advanceDigitRun(s, i)
     if i == expStart:
       jsonError("exponent part must have at least one digit", i)
     if i - expStart > 10:

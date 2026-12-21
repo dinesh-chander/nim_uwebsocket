@@ -120,6 +120,25 @@ int log_needs_escape(const uint8_t *src, size_t len) {
     return 0;
 }
 
+int log_has_marker(const uint8_t *src, size_t len) {
+    size_t i = 0;
+    const uint8x16_t v_lo = vdupq_n_u8(0x1D);
+    const uint8x16_t v_hi = vdupq_n_u8(0x20);
+    while (i + 16 <= len) {
+        uint8x16_t chunk = vld1q_u8(src + i);
+        /* Markers are the contiguous range 0x1D..0x1F: non-marker iff
+         * b < 0x1D or b >= 0x20. */
+        uint8x16_t non_marker = vorrq_u8(vcltq_u8(chunk, v_lo), vcltq_u8(v_hi, chunk));
+        if (vmaxvq_u8(vbicq_u8(vdupq_n_u8(0xFF), non_marker)) != 0) return 1;
+        i += 16;
+    }
+    for (; i < len; i++) {
+        uint8_t c = src[i];
+        if (c >= 0x1D && c <= 0x1F) return 1;
+    }
+    return 0;
+}
+
 #elif defined(__x86_64__) || defined(_M_X64)
 #include <emmintrin.h>
 
@@ -183,6 +202,24 @@ int log_needs_escape(const uint8_t *src, size_t len) {
     return 0;
 }
 
+int log_has_marker(const uint8_t *src, size_t len) {
+    size_t i = 0;
+    const __m128i v_lo = _mm_set1_epi8((char)0x1D);
+    const __m128i v_hi = _mm_set1_epi8((char)0x1F);
+    while (i + 16 <= len) {
+        __m128i chunk = _mm_loadu_si128((const __m128i *)(src + i));
+        __m128i marker = _mm_and_si128(_mm_cmpeq_epi8(_mm_min_epu8(chunk, v_hi), chunk),
+                                       _mm_cmpeq_epi8(_mm_max_epu8(chunk, v_lo), chunk));
+        if (_mm_movemask_epi8(marker) != 0) return 1;
+        i += 16;
+    }
+    for (; i < len; i++) {
+        uint8_t c = src[i];
+        if (c >= 0x1D && c <= 0x1F) return 1;
+    }
+    return 0;
+}
+
 #else
 
 size_t log_json_escape(const uint8_t *src, size_t len, uint8_t *dst) {
@@ -204,6 +241,14 @@ int log_needs_escape(const uint8_t *src, size_t len) {
     for (size_t i = 0; i < len; i++) {
         uint8_t c = src[i];
         if (c < 0x20 || c == 0x22 || c == 0x5C) return 1;
+    }
+    return 0;
+}
+
+int log_has_marker(const uint8_t *src, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        uint8_t c = src[i];
+        if (c >= 0x1D && c <= 0x1F) return 1;
     }
     return 0;
 }

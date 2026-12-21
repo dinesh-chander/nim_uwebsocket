@@ -7,6 +7,7 @@
 import std/[strutils, unittest]
 
 import ../../nim_fastjson
+import ../../nim_fastjson/direct_engine
 
 type
   Payload = object
@@ -49,6 +50,26 @@ suite "fastjson SIMD scan boundaries":
                "\"x\"" & ws16 & "," & ws32 & "\"n\"" & ws16 & ":7" & ws32 & "}"
     let back = fj.deserialize(json, Payload)
     check back == Payload(s: "x", n: 7)
+
+  test "long digit runs skip exactly (vector digit scan)":
+    # Digit runs crossing the 16-byte vector threshold in skipJsonNumber:
+    # int, fraction, and exponent parts, plus terminators at every lane
+    # boundary and the leading-zero / empty-part rejections.
+    for digits in [15, 16, 17, 31, 32, 33, 63, 64, 100]:
+      let num = "1" & repeat("23456789", digits div 8 + 1)[0 ..< digits - 1]
+      var i = 0
+      skipJsonValue(num, i)
+      check i == digits
+      i = 0
+      skipJsonValue(num & "." & repeat("9", digits), i)
+      check i == 2 * digits + 1
+      i = 0
+      skipJsonValue(num & "e-" & repeat("1", 10), i)
+      check i == digits + 12
+    for bad in ["01", "1.", "1e", "1e+", "-" & repeat("9", 20) & ".5e", repeat("9", 40) & "e12345678901"]:
+      var i = 0
+      expect JsonError:
+        skipJsonValue(bad, i)
 
   test "invalid UTF-8 after a long ASCII prefix is rejected":
     let json = "{\"s\":\"" & repeat('a', 64) & "\xff\",\"n\":1}"

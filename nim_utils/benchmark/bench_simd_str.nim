@@ -50,12 +50,12 @@ let lengths = @[16, 64, 128, 256, 1024]
 echo "== near-miss (first differing byte decides) =="
 for n in lengths:
   let m = bench("equalMem (memcmp)", n, Iters, proc(a,b:pointer;n:int):bool = equalMem(a,b,n))
-  let s = bench("simdStrEquals (SSE2)", n, Iters, proc(a,b:pointer;n:int):bool = simdStrEquals(a,b,n))
+  let s = bench("simdStrEquals (SSE2/AVX2)", n, Iters, proc(a,b:pointer;n:int):bool = simdStrEquals(a,b,n))
   echo fmt"   speedup: {m / s:.2f}x"
 
 echo ""
 echo "== exact match (full scan required) =="
 for n in lengths:
   let m = benchMatch("equalMem (memcmp)", n, Iters, proc(a,b:pointer;n:int):bool = equalMem(a,b,n))
-  let s = benchMatch("simdStrEquals (SSE2)", n, Iters, proc(a,b:pointer;n:int):bool = simdStrEquals(a,b,n))
+  let s = benchMatch("simdStrEquals (SSE2/AVX2)", n, Iters, proc(a,b:pointer;n:int):bool = simdStrEquals(a,b,n))
   echo fmt"   speedup: {m / s:.2f}x"
