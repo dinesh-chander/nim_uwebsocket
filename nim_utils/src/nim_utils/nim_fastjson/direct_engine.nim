@@ -2203,6 +2203,52 @@ proc swarNeedsEscape8(p: pointer): bool {.inline.} =
     hasZeroByte(chunk xor SlashMask) or
     ((chunk - ControlFloor) and (not chunk) and ByteHighBits) != 0'u64
 
+when fastjsonScanUseSse2:
+  proc simdNeedsEscape16(p: pointer): bool {.inline.} =
+    ## 16-byte vector form of `swarNeedsEscape8`: any high-bit byte,
+    ## quote, backslash, or control byte. `p` must address 16 bytes.
+    let d = mm_loadu_si128(cast[ptr uint64](p))
+    if mm_movemask_epi8(d) != 0:
+      return true
+    let u = mm_or_si128(mm_or_si128(mm_cmpeq_epi8(d, mm_set1_epi8(0x22'u8)),
+                                    mm_cmpeq_epi8(d, mm_set1_epi8(0x5c'u8))),
+                        mm_cmpeq_epi8(mm_min_epu8(d, mm_set1_epi8(0x1f'u8)), d))
+    mm_movemask_epi8(u) != 0
+
+when fastjsonScanUseNeon:
+  proc simdNeedsEscape16(p: pointer): bool {.inline.} =
+    ## NEON 16-byte form of `swarNeedsEscape8`; `p` must address 16 bytes.
+    let d = vld1q_u8(p)
+    let u = vorrq_u8(vorrq_u8(vorrq_u8(vcltq_u8(d, vdupq_n_u8(0x20'u8)),
+                                    vceqq_u8(d, vdupq_n_u8(0x22'u8))),
+                         vceqq_u8(d, vdupq_n_u8(0x5c'u8))),
+                     vshrq_n_u8(d, 7))
+    vmaxvq_u8(u) != 0
+
+proc shortStringAllSafe(value: string): bool {.inline.} =
+  ## True iff `value` (len <= 16) needs no JSON escaping under the
+  ## conservative `swarNeedsEscape8` predicate (high-bit bytes count as
+  ## unsafe, so the slow path re-scans them with the exact predicate).
+  ## Exactly 16 bytes take one vector test; 8..15 keep the overlapping
+  ## SWAR pair (a 16-byte load would read past the string), < 8 scalar.
+  let vlen = value.len
+  when fastjsonScanUseSimd:
+    if vlen == 16:
+      return not simdNeedsEscape16(unsafeAddr value[0])
+  if vlen >= 8:
+    let vPtr = unsafeAddr value[0]
+    if swarNeedsEscape8(vPtr):
+      return false
+    if vlen > 8 and swarNeedsEscape8(cast[pointer](cast[uint](vPtr) + uint(vlen - 8))):
+      return false
+    return true
+  var ci = 0
+  while ci < vlen:
+    if NeedsEscape[ord(value[ci])]:
+      return false
+    inc ci
+  true
+
 proc cPutJsonEscaped(buf: var string, pos: var int, value: string) {.inline.} =
   let vlen = value.len
   ensureRoom(buf, pos, worstJsonStringBytes(vlen, 2))
@@ -2210,27 +2256,12 @@ proc cPutJsonEscaped(buf: var string, pos: var int, value: string) {.inline.} =
     buf[pos] = '"'; buf[pos + 1] = '"'
     pos += 2
     return
-  if vlen <= 16:
-    var allSafe = true
-    let vPtr = unsafeAddr value[0]
-    if vlen >= 8:
-      if swarNeedsEscape8(vPtr):
-        allSafe = false
-      elif vlen > 8 and swarNeedsEscape8(cast[pointer](cast[uint](vPtr) + uint(vlen - 8))):
-        allSafe = false
-    else:
-      var ci = 0
-      while ci < vlen:
-        if NeedsEscape[ord(value[ci])]:
-          allSafe = false
-          break
-        inc ci
-    if allSafe:
-      buf[pos] = '"'
-      copyMem(addr buf[pos + 1], unsafeAddr value[0], vlen)
-      buf[pos + 1 + vlen] = '"'
-      pos += vlen + 2
-      return
+  if vlen <= 16 and shortStringAllSafe(value):
+    buf[pos] = '"'
+    copyMem(addr buf[pos + 1], unsafeAddr value[0], vlen)
+    buf[pos + 1 + vlen] = '"'
+    pos += vlen + 2
+    return
   # Full path: SIMD scan + copy loop
   buf[pos] = '"'; inc pos
   var i = 0
@@ -2242,7 +2273,8 @@ proc cPutJsonEscaped(buf: var string, pos: var int, value: string) {.inline.} =
       pos += safeLen
     if safe >= vlen:
       break
-    ensureRoom(buf, pos, 8)
+    # No room check: the entry `ensureRoom` reserved the worst-case
+    # expansion for the whole string (<= 6 bytes per input byte).
     let b = ord(value[safe])
     let escLen = int(EscapeSeq.lens[b])
     var esc = EscapeSeq.seqs[b]
@@ -2265,13 +2297,14 @@ proc cPutStrUnescaped(buf: var string, pos: var int, value: string) {.inline.} =
 proc cPutJsonBodySlow(buf: var string, pos: var int, value: string, vlen: int) =
   ## Slow path for strings that need escaping or are long: SWAR-scanned safe
   ## spans copied with memcpy, escape bytes written from the EscapeSeq table.
-  ensureRoom(buf, pos, worstJsonStringBytes(vlen, 1))
+  ## Caller (`cPutJsonBody`) has already reserved the worst-case expansion
+  ## (`worstJsonStringBytes(vlen, 1)`), so no per-span room check is needed:
+  ## every byte expands to at most 6 output bytes plus the closing quote.
   var i = 0
   while i < vlen:
     let safe = copySafeJsonBytesFused(value, i, buf, pos)
     if safe >= vlen:
       break
-    ensureRoom(buf, pos, 8)
     let b = ord(value[safe])
     let escLen = int(EscapeSeq.lens[b])
     var esc = EscapeSeq.seqs[b]
@@ -2287,26 +2320,11 @@ proc cPutJsonBody(buf: var string, pos: var int, value: string) {.inline.} =
   if vlen == 0:
     buf[pos] = '"'; inc pos
     return
-  if vlen <= 16:
-    var allSafe = true
-    let vPtr = unsafeAddr value[0]
-    if vlen >= 8:
-      if swarNeedsEscape8(vPtr):
-        allSafe = false
-      elif vlen > 8 and swarNeedsEscape8(cast[pointer](cast[uint](vPtr) + uint(vlen - 8))):
-        allSafe = false
-    else:
-      var ci = 0
-      while ci < vlen:
-        if NeedsEscape[ord(value[ci])]:
-          allSafe = false
-          break
-        inc ci
-    if allSafe:
-      copyMem(addr buf[pos], unsafeAddr value[0], vlen)
-      pos += vlen
-      buf[pos] = '"'; inc pos
-      return
+  if vlen <= 16 and shortStringAllSafe(value):
+    copyMem(addr buf[pos], unsafeAddr value[0], vlen)
+    pos += vlen
+    buf[pos] = '"'; inc pos
+    return
   cPutJsonBodySlow(buf, pos, value, vlen)
 
 proc cPutStrUnescapedBody(buf: var string, pos: var int, value: string) {.inline.} =

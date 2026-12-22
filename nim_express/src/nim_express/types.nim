@@ -801,6 +801,8 @@ type
     overloadAdaptiveCooldownRequests*: int
     ## WebSocket keepalive interval in ms.
     wsKeepaliveIntervalMs*: int
+    ## Timer ticks to spread one keepalive sweep over; zero pings all per tick.
+    wsKeepaliveStaggerTicks*: int
     ## WebSocket idle timeout in seconds.
     wsIdleTimeoutSeconds*: int
     ## WebSocket max backpressure bytes.

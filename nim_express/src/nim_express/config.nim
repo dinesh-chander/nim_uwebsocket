@@ -117,6 +117,7 @@ proc defaultAppEnvConfig*(): AppEnvConfig =
     overloadAdaptiveRelaxStepPercent: defaults.overloadAdaptiveRelaxStepPercent,
     overloadAdaptiveCooldownRequests: defaults.overloadAdaptiveCooldownRequests,
     wsKeepaliveIntervalMs: defaults.wsKeepaliveInterval,
+    wsKeepaliveStaggerTicks: defaults.wsKeepaliveStaggerTicks,
     wsIdleTimeoutSeconds: defaults.wsIdleTimeoutSeconds,
     wsMaxBackpressureBytes: defaults.wsMaxBackpressure,
     wsBackpressureHighWaterBytes: defaults.wsBackpressureHighWaterBytes,
@@ -480,6 +481,7 @@ proc applyJsonConfig(cfg: var AppEnvConfig, root: JsonNode) =
 
   let websocket = readObj(root, "websocket")
   cfg.wsKeepaliveIntervalMs = readInt(websocket, "keepaliveIntervalMs", cfg.wsKeepaliveIntervalMs, 0)
+  cfg.wsKeepaliveStaggerTicks = readInt(websocket, "keepaliveStaggerTicks", cfg.wsKeepaliveStaggerTicks, 0)
   cfg.wsIdleTimeoutSeconds = readInt(websocket, "idleTimeoutSeconds", cfg.wsIdleTimeoutSeconds, 0)
   cfg.wsMaxBackpressureBytes = readInt(websocket, "maxBackpressureBytes", cfg.wsMaxBackpressureBytes, 0)
   cfg.wsBackpressureHighWaterBytes = readInt(websocket, "backpressureHighWaterBytes", cfg.wsBackpressureHighWaterBytes, 0)
@@ -584,6 +586,7 @@ proc applyEnvOverrides(cfg: var AppEnvConfig) =
   cfg.overloadAdaptiveCooldownRequests = parseEnvIntBounded("NIM_EXPRESS_OVERLOAD_ADAPTIVE_COOLDOWN_REQUESTS", cfg.overloadAdaptiveCooldownRequests, 1)
 
   cfg.wsKeepaliveIntervalMs = parseEnvIntBounded("NIM_EXPRESS_WS_KEEPALIVE_INTERVAL_MS", cfg.wsKeepaliveIntervalMs, 0)
+  cfg.wsKeepaliveStaggerTicks = parseEnvIntBounded("NIM_EXPRESS_WS_KEEPALIVE_STAGGER_TICKS", cfg.wsKeepaliveStaggerTicks, 0)
   cfg.wsIdleTimeoutSeconds = parseEnvIntBounded("NIM_EXPRESS_WS_IDLE_TIMEOUT_SEC", cfg.wsIdleTimeoutSeconds, 0)
   cfg.wsMaxBackpressureBytes = parseEnvIntBounded("NIM_EXPRESS_WS_MAX_BACKPRESSURE_BYTES", cfg.wsMaxBackpressureBytes, 0)
   cfg.wsBackpressureHighWaterBytes = parseEnvIntBounded("NIM_EXPRESS_WS_BACKPRESSURE_HIGH_WATER_BYTES", cfg.wsBackpressureHighWaterBytes, 0)
@@ -609,7 +612,9 @@ proc applyEnvOverrides(cfg: var AppEnvConfig) =
   cfg.wsCompressionDisableForText = parseEnvBool("NIM_EXPRESS_WS_COMPRESSION_DISABLE_FOR_TEXT", cfg.wsCompressionDisableForText)
   cfg.wsCompressionBackpressureBypassBytes = parseEnvIntBounded("NIM_EXPRESS_WS_COMPRESSION_BACKPRESSURE_BYPASS_BYTES", cfg.wsCompressionBackpressureBypassBytes, 0)
   cfg.wsWriteCoalesceMaxBytes = parseEnvIntBounded("NIM_EXPRESS_WS_WRITE_COALESCE_MAX_BYTES", cfg.wsWriteCoalesceMaxBytes, 0)
-  cfg.wsWriteCoalesceMaxFrames = parseEnvIntBounded("NIM_EXPRESS_WS_WRITE_COALESCE_MAX_FRAMES", cfg.wsWriteCoalesceMaxFrames, 0)
+  let wsCoalesceFramesRaw = getEnv("NIM_EXPRESS_WS_WRITE_COALESCE_MAX_FRAMES", "").strip()
+  if wsCoalesceFramesRaw.len > 0:
+    cfg.wsWriteCoalesceMaxFrames = normalizeWsWriteCoalesceMaxFrames(parseIntBounded(wsCoalesceFramesRaw, -1, 0, int.high), cfg.wsWriteCoalesceMaxFrames)
   cfg.wsSocketRecvBufferBytes = parseEnvIntBounded("NIM_EXPRESS_WS_RECV_BUFFER", cfg.wsSocketRecvBufferBytes, 0)
   cfg.wsSocketSendBufferBytes = parseEnvIntBounded("NIM_EXPRESS_WS_SEND_BUFFER", cfg.wsSocketSendBufferBytes, 0)
   cfg.wsSocketNotSentLowWaterBytes = parseEnvIntBounded("NIM_EXPRESS_WS_NOTSENT_LOWWATER", cfg.wsSocketNotSentLowWaterBytes, 0)

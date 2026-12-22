@@ -34,7 +34,11 @@ Approximately 3,800 lines across the eventing/networking backends:
 - **Rate-limited warning logging** (`LIBUS_ENABLE_LOGGING`,
   `LIBUS_LOG_RATE_LIMIT=64`) in `bsd.c`.
 - **io_uring backend work** in `src/io_uring/` (`io_loop.c`, `io_socket.c`,
-  `io_context.c`, `internal.h`) — the largest patch set (~2,100 lines).
+  `io_context.c`, `internal.h`) — the largest patch set (~2,100 lines). Loop
+  wait policy: `us_internal_submit_ring` in `io_loop.c`, gated by
+  `LIBUS_IO_URING_BATCH_WAIT` (default `0` = legacy `submit_and_wait(1)`);
+  measured slower when enabled, see `PERF-IOU-002` in
+  `docs/performance_optimization_task_list.md`.
 - **epoll eventfd error checking** in `eventing/epoll_kqueue.c`.
 
 ## How to upgrade again

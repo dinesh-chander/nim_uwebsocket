@@ -145,17 +145,20 @@ proc toLowerInPlace(s: var string) {.inline.} =
     if c >= 'A' and c <= 'Z':
       s[i] = chr(ord(c) + 32)
 
-proc findCrLf(data: string, start: int): int {.inline.} =
-  ## Find the next \r\n at/after `start`, or -1. SIMD (nimsimd SSE2 on amd64,
-  ## NEON on arm64) tests 16 byte pairs per vector; a scalar tail resolves the
-  ## short remainder. The SIMD loop only runs while 17 bytes remain, so short
-  ## lines use the tail only.
+proc findCrLfPtr(p: pointer, len: int, start: int): int {.inline.} =
+  ## Find the next \r\n at/after `start` in the `len` bytes at `p`, or -1.
+  ## SIMD (nimsimd SSE2 on amd64, NEON on arm64) tests 16 byte pairs per
+  ## vector; a scalar tail resolves the short remainder. The SIMD loop only
+  ## runs while 17 bytes remain, so short lines use the tail only. Returns
+  ## an index relative to `p` (not `start`).
+  if p == nil or len <= 0 or start < 0 or start >= len:
+    return -1
+  let bytes = cast[ptr UncheckedArray[byte]](p)
   var i = start
-  let len = data.len
   when http1CrlfUseSse2:
     while i + 17 <= len:
-      let vcr = mm_loadu_si128(cast[ptr uint64](unsafeAddr data[i]))
-      let vlf = mm_loadu_si128(cast[ptr uint64](unsafeAddr data[i + 1]))
+      let vcr = mm_loadu_si128(cast[pointer](cast[uint](p) + uint(i)))
+      let vlf = mm_loadu_si128(cast[pointer](cast[uint](p) + uint(i + 1)))
       let hit = mm_and_si128(mm_cmpeq_epi8(vcr, mm_set1_epi8(13.uint8)),
                              mm_cmpeq_epi8(vlf, mm_set1_epi8(10.uint8)))
       var m = mm_movemask_epi8(hit)
@@ -166,23 +169,86 @@ proc findCrLf(data: string, start: int): int {.inline.} =
       i += 16
   elif http1CrlfUseNeon:
     while i + 17 <= len:
-      let hit = vandq_u8(vceqq_u8(vld1q_u8(unsafeAddr data[i]), vdupq_n_u8(13'u8)),
-                         vceqq_u8(vld1q_u8(unsafeAddr data[i + 1]), vdupq_n_u8(10'u8)))
+      let hit = vandq_u8(vceqq_u8(vld1q_u8(cast[pointer](cast[uint](p) + uint(i))), vdupq_n_u8(13'u8)),
+                         vceqq_u8(vld1q_u8(cast[pointer](cast[uint](p) + uint(i + 1))), vdupq_n_u8(10'u8)))
       if vmaxvq_u8(hit) != 0:
         # Vector hit: rescan the 16 starting positions scalarly (the
-        # i + 17 guard keeps data[i + j + 1] in bounds).
+        # i + 17 guard keeps bytes[i + j + 1] in bounds).
         var j = 0
         while j < 16:
-          if data[i + j] == '\r' and data[i + j + 1] == '\n':
+          if bytes[i + j] == 13 and bytes[i + j + 1] == 10:
             return i + j
           inc j
       i += 16
   let limit = len - 1
   while i < limit:
-    if data[i] == '\r' and data[i + 1] == '\n':
+    if bytes[i] == 13 and bytes[i + 1] == 10:
       return i
     i += 1
   -1
+
+proc findCrLf(data: string, start: int): int {.inline.} =
+  ## Find the next \r\n at/after `start` in `data`, or -1.
+  if data.len == 0:
+    return -1
+  findCrLfPtr(unsafeAddr data[0], data.len, start)
+
+proc findCrLfCrLfPtr(p: pointer, len: int): int {.inline.} =
+  ## Find the first \r\n\r\n in the `len` bytes at `p`, or -1. Reuses
+  ## `findCrLfPtr` for each candidate CRLF and verifies the following
+  ## CRLF scalarly, so the SIMD scan stays authoritative for the search.
+  if p == nil or len < 4:
+    return -1
+  let bytes = cast[ptr UncheckedArray[byte]](p)
+  var pos = 0
+  while true:
+    let at = findCrLfPtr(p, len, pos)
+    if at < 0 or at + 3 >= len:
+      return -1
+    if bytes[at + 2] == 13 and bytes[at + 3] == 10:
+      return at
+    pos = at + 2
+
+## Find the first \r\n\r\n at/after `start` in `data`, or -1.
+proc findCrLfCrLf*(data: string, start: int = 0): int {.inline.} =
+  if data.len == 0 or start < 0:
+    return -1
+  if start == 0:
+    return findCrLfCrLfPtr(unsafeAddr data[0], data.len)
+  if start >= data.len:
+    return -1
+  let at = findCrLfCrLfPtr(unsafeAddr data[start], data.len - start)
+  if at < 0: -1 else: at + start
+
+## True when the combined `buf` + `data` prefix contains \r\n\r\n within
+## the first `MaxHttp1HeaderBytes + 4` bytes. Each buffer is scanned with
+## the SIMD `findCrLfCrLfPtr`; only the three starts straddling the
+## buf/data boundary are checked scalarly, so a terminator split across
+## the two buffers is not missed.
+proc hasHeaderTerminatorWithinCap*(buf: string, data: cstring, length: cint): bool {.inline.} =
+  if data == nil or length <= 0:
+    return findCrLfCrLf(buf, 0) >= 0
+  let oldLen = buf.len
+  let scanLen = min(oldLen + int(length), MaxHttp1HeaderBytes + 4)
+  if scanLen < 4:
+    return false
+  let bufScan = min(oldLen, scanLen)
+  if bufScan >= 4 and buf.len > 0 and findCrLfCrLfPtr(unsafeAddr buf[0], bufScan) >= 0:
+    return true
+  if oldLen < scanLen:
+    let dataScan = min(int(length), scanLen - oldLen)
+    if dataScan >= 4 and findCrLfCrLfPtr(cast[pointer](data), dataScan) >= 0:
+      return true
+    if oldLen > 0:
+      for at in max(0, oldLen - 3) ..< oldLen:
+        if at + 3 < scanLen:
+          let b0 = buf[at]
+          let b1 = if at + 1 < oldLen: buf[at + 1] else: data[at + 1 - oldLen]
+          let b2 = if at + 2 < oldLen: buf[at + 2] else: data[at + 2 - oldLen]
+          let b3 = if at + 3 < oldLen: buf[at + 3] else: data[at + 3 - oldLen]
+          if b0 == '\r' and b1 == '\n' and b2 == '\r' and b3 == '\n':
+            return true
+  false
 
 proc asciiEq(data: string, start: int, token: string): bool {.inline.} =
   if start < 0 or start + token.len > data.len:
@@ -450,7 +516,7 @@ proc feedData*(parser: var Http1Parser, data: string, consumed: var int): bool =
         consumed = data.len
         return false
     of psChunkedBody:
-      let lineEnd = data.find("\r\n", pos)
+      let lineEnd = findCrLf(data, pos)
       if lineEnd < 0:
         if data.len - pos > MaxChunkSizeLineLen:
           parser.state = psError

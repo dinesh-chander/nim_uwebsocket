@@ -33,6 +33,12 @@
 #ifndef LIBUS_IO_URING_ENTRIES
 #define LIBUS_IO_URING_ENTRIES 2048
 #endif
+/* When 1, us_loop_run submits without blocking while completions are already
+ * queued; it blocks in io_uring_submit_and_wait only when the CQ is empty.
+ * 0 preserves the legacy submit_and_wait(1) on every iteration. */
+#ifndef LIBUS_IO_URING_BATCH_WAIT
+#define LIBUS_IO_URING_BATCH_WAIT 0
+#endif
 
 enum pointer_tags {
     SOCKET_READ,

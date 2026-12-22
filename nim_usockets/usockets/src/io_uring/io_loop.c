@@ -272,6 +272,29 @@ next_context:
     }
 }
 
+/* Flush pending SQEs, blocking only when no completion is already queued.
+ * The CQ drain below already processes every available CQE and
+ * us_internal_loop_pre/post plus close/timer cleanup still run once per
+ * batch, so timer fairness, async wakeups and close cleanup are unchanged.
+ * With LIBUS_IO_URING_BATCH_WAIT disabled this is exactly the legacy
+ * io_uring_submit_and_wait(1) on every iteration. Returns < 0 on submit
+ * error, for the caller's existing free-closed/post/continue handling. */
+#if LIBUS_IO_URING_BATCH_WAIT
+static int us_internal_submit_ring(struct us_loop_t *loop) {
+    if (io_uring_cq_ready(&loop->ring) > 0) {
+        if (io_uring_sq_ready(&loop->ring) > 0) {
+            return io_uring_submit(&loop->ring);
+        }
+        return 0;
+    }
+    return io_uring_submit_and_wait(&loop->ring, 1);
+}
+#else
+static int us_internal_submit_ring(struct us_loop_t *loop) {
+    return io_uring_submit_and_wait(&loop->ring, 1);
+}
+#endif
+
 void us_loop_run(struct us_loop_t *loop) {
     if (!loop) {
         return;
@@ -289,7 +312,7 @@ void us_loop_run(struct us_loop_t *loop) {
         us_internal_arm_inactive_listen_sockets(loop);
         loop->wakeup_async_pending = 0;
 
-        if (io_uring_submit_and_wait(&loop->ring, 1) < 0) {
+        if (us_internal_submit_ring(loop) < 0) {
             us_internal_free_closed_sockets(loop);
             us_internal_loop_post(loop);
             continue;

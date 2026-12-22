@@ -8,6 +8,7 @@ when not (defined(macosx) and defined(LIBUS_USE_GCD)):
   import std/cpuinfo
 import nim_fasthttpclient/client
 import nim_fasthttpclient/types
+import nim_fasthttpclient/ws_frame
 import nim_usockets/usockets
 
 const
@@ -56,6 +57,8 @@ type
     outMps*: float64
     opcode*: WsOpcode
     tickMs*: int
+    ## Reuse one pre-masked frame per payload instead of encoding a frame on every send.
+    staticFrame*: bool
     ## Optional outbound bind IPs (round-robin) to scale past ~28k conns to one dst IP:port.
     bindHosts*: seq[string]
     ## Spread bootstrap ``connect()`` issuance per worker over this many seconds (0 = minimal delay).
@@ -118,6 +121,8 @@ type
     sendSeq*: seq[uint64]
     payloadScratch*: seq[string]
     seqFieldOffset*: seq[int]
+    staticFrame*: bool
+    staticFrames*: seq[string]
     openSlots*: seq[int]
     openSlotPos*: seq[int]
     connectAttemptsIssued*: seq[int]
@@ -142,6 +147,7 @@ type
     outMps*: float64
     opcode*: WsOpcode
     tickMs*: int
+    staticFrame*: bool
     connectionsPerThread*: int
     duration*: int
     drainSec*: int
@@ -165,6 +171,21 @@ proc generateTestPayload*(size: int): string =
   result = newString(size)
   for i in 0..<size:
     result[i] = chr(65 + (i mod 26))
+
+## Build one masked frame for a payload and opcode, ready to resend unchanged.
+proc buildStaticFrame*(payload: string, opcode: WsOpcode): string =
+  encodeWsFrame(opcode, payload, masked = true)
+
+## Return the index into a worker's prebuilt static frames, or -1 when none applies.
+proc staticFrameIndex*(payloadKind: PayloadKind, slotIx: int, frameCount: int): int {.inline.} =
+  if frameCount <= 0:
+    return -1
+  if payloadKind == pkAlpha:
+    return 0
+  if slotIx >= 0 and slotIx < frameCount:
+    slotIx
+  else:
+    -1
 
 proc appendPaddedUint(dst: var string, value: uint64, width: int) {.inline.} =
   var digits: array[20, char]
@@ -301,6 +322,7 @@ proc parseCommandLine*(): WsClientConfig =
   result.outMps = 0.0
   result.opcode = woText
   result.tickMs = DefaultTickMs
+  result.staticFrame = false
   result.bindHosts = @[]
   result.rampSec = 20
   result.connectRetries = 15
@@ -388,6 +410,13 @@ proc parseCommandLine*(): WsClientConfig =
     of "--tick-ms":
       let v = nv()
       if v.len > 0: result.tickMs = parseInt(v)
+    of "--static-frame":
+      if val.len > 0:
+        result.staticFrame = parseBool(val)
+      else:
+        result.staticFrame = true
+    of "--no-static-frame":
+      result.staticFrame = false
     of "--ramp-sec":
       let v = nv()
       if v.len > 0: result.rampSec = parseInt(v)
@@ -433,6 +462,8 @@ proc parseCommandLine*(): WsClientConfig =
       echo "  --out-mps R           Per-connection outbound msg/s from timer (0 = off; default 0)"
       echo "  --opcode text|binary  Outbound application frame opcode (default text)"
       echo "  --tick-ms MS          Timer step for --out-mps (default 10)"
+      echo "  --static-frame        Pre-build and reuse one masked frame per payload (static len only)"
+      echo "  --no-static-frame     Encode a fresh frame on every send (default)"
       echo ""
       echo "Ramp & reconnect"
       echo "  --ramp-sec SEC        Spread bootstrap connects per worker over SEC seconds (default 20; 0 = fastest)"
@@ -493,6 +524,8 @@ proc parseCommandLine*(): WsClientConfig =
     result.maxLen = result.msgLen
   if result.tickMs < 1:
     quit "--tick-ms must be >= 1"
+  if result.staticFrame and result.lenMode != plmStatic:
+    quit "--static-frame requires --len static"
   if result.openMessages < 0:
     quit "--open-msgs must be >= 0"
   if result.outMps < 0:
@@ -667,9 +700,37 @@ proc onRetrySweepFire(timer: UsTimerPtr) {.cdecl.} =
     return
   processPendingRetries(ctx)
 
+const StaticSendBufLimit = 16 * 1024 * 1024
+
+## Write a pre-encoded masked frame without re-encoding, buffering short writes like the client send path.
+proc sendPrebuiltFrame(state: WsConnection, frame: string) {.inline, gcsafe.} =
+  if state == nil or state.socket == nil or state.state != csOpen or frame.len == 0:
+    return
+  if frame.len > StaticSendBufLimit:
+    return
+  if state.sendBuf.len > state.sendBufPos:
+    if state.sendBuf.len + frame.len > StaticSendBufLimit:
+      return
+    state.sendBuf.add frame
+    return
+  let written = us_socket_write(if state.useSsl: 1.cint else: 0.cint, state.socket, frame.cstring, frame.len.cint, 0)
+  if written < cint(frame.len):
+    let start = if written > 0: int(written) else: 0
+    let remaining = frame.len - start
+    state.sendBuf.setLen(remaining)
+    state.sendBufPos = 0
+    if remaining > 0:
+      copyMem(addr state.sendBuf[0], unsafeAddr frame[start], remaining)
+
 proc sendOneApp(ctx: ptr WorkerContext, state: WsConnection, slotIx: int) {.inline, gcsafe.} =
   if ctx == nil or ctx.done or ctx.draining: return
   if state == nil or state.state != csOpen: return
+  if ctx.staticFrame:
+    let frameIx = staticFrameIndex(ctx.payloadKind, slotIx, ctx.staticFrames.len)
+    if frameIx >= 0:
+      sendPrebuiltFrame(state, ctx.staticFrames[frameIx])
+      inc ctx.localStats.sent
+      return
   let pl =
     case ctx.payloadKind
     of pkAlpha:
@@ -822,6 +883,7 @@ proc workerThread(args: WorkerArgs) {.thread.} =
     ctx.rateCredit = 0.0
     ctx.opcode = args.opcode
     ctx.tickMs = args.tickMs
+    ctx.staticFrame = args.staticFrame
     ctx.connectedCount = 0
     ctx.done = false
     ctx.draining = false
@@ -859,6 +921,14 @@ proc workerThread(args: WorkerArgs) {.thread.} =
       for i in 0..<args.connectionsPerThread:
         ctx.payloadScratch[i] = generateRealtimePayload(args.maxLen, args.workerId, i, 0'u64, 12)
         ctx.seqFieldOffset[i] = seqOffsetInRealtimePayload(ctx.payloadScratch[i])
+    if args.staticFrame:
+      case args.payloadKind
+      of pkAlpha:
+        ctx.staticFrames = @[buildStaticFrame(args.staticPayload, args.opcode)]
+      of pkRealtime:
+        ctx.staticFrames = newSeq[string](args.connectionsPerThread)
+        for i in 0..<args.connectionsPerThread:
+          ctx.staticFrames[i] = buildStaticFrame(ctx.payloadScratch[i], args.opcode)
     ctx.openSlots = @[]
     ctx.openSlotPos = newSeq[int](args.connectionsPerThread)
     for i in 0 ..< ctx.openSlotPos.len:
@@ -997,6 +1067,7 @@ when isMainModule:
   echo "  Out mps/conn: ", config.outMps
   echo "  Opcode:       ", config.opcode
   echo "  Rate tick:    ", config.tickMs, " ms"
+  echo "  Static frame: ", config.staticFrame
   echo "  Ramp:         ", config.rampSec, " s/worker bootstrap spread (0 = fastest)"
   echo "  Retries:      ", config.connectRetries, " × ", config.connectRetryDelayMs, " ms delay"
   if config.bindHosts.len > 0:
@@ -1041,6 +1112,7 @@ when isMainModule:
       outMps: config.outMps,
       opcode: config.opcode,
       tickMs: config.tickMs,
+      staticFrame: config.staticFrame,
       connectionsPerThread: connectionsPerThread + remainder,
       duration: config.duration,
       drainSec: config.drainSec,
@@ -1074,6 +1146,7 @@ when isMainModule:
         outMps: config.outMps,
         opcode: config.opcode,
         tickMs: config.tickMs,
+        staticFrame: config.staticFrame,
         connectionsPerThread: cpt,
         duration: config.duration,
         drainSec: config.drainSec,

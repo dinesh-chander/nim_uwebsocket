@@ -976,8 +976,7 @@ proc insertFastMapStringRaw(
     inc storage.used
   idx
 
-proc rehashFastMapStringNim(storage: FastMapStringNimStorage, newCap: int) =
-  let targetCap = desiredFastMapStringNimCap(max(1, newCap))
+proc rehashFastMapStringNimAtCap(storage: FastMapStringNimStorage, targetCap: int) =
   let oldCtrl = storage.ctrl
   let oldEntries = storage.entries
   let oldCap = storage.capacity
@@ -1019,6 +1018,9 @@ proc rehashFastMapStringNim(storage: FastMapStringNimStorage, newCap: int) =
   # Free old tables
   c_free(oldCtrl)
   c_free(oldEntries)
+
+proc rehashFastMapStringNim(storage: FastMapStringNimStorage, newCap: int) =
+  rehashFastMapStringNimAtCap(storage, desiredFastMapStringNimCap(max(1, newCap)))
 
 proc ensureFastMapStringCapacity(storage: FastMapStringNimStorage, targetCount: int) =
   if storage.capacity == 0 or targetCount > storage.growAt:
@@ -1101,6 +1103,13 @@ proc delFastMapString(storage: FastMapStringNimStorage, key: string): bool =
   swSetCtrl(storage, idx, FastMapCtrlDeleted)
   if storage.count == 0:
     clearFastMapString(storage)
+  elif storage.capacity > SwGroupSize and storage.used > storage.count * 3:
+    # Tombstones (used - count) exceed twice the live entries: rebuild
+    # in place at the same capacity, clearing tombstones without a
+    # shrink/grow rehash cycle for the next inserts. Rehashing
+    # moves entries (arena pointers unchanged) and reuses stored hashes,
+    # so hashConsistent and string views stay valid.
+    rehashFastMapStringNimAtCap(storage, storage.capacity)
   else:
     maybeCompactFastMapStringArena(storage)
   true
@@ -1502,7 +1511,10 @@ proc delFastMapGeneric[V](storage: FastMapNimStorage[V], key: string): bool =
     for i in 0..<storage.entries.len:
       storage.ctrl[i] = FastMapCtrlEmpty
       storage.entries[i] = default(FastMapNimEntry[V])
-  elif storage.count * 4 < storage.used and storage.entries.len > 16:
+  elif storage.entries.len > 16 and storage.used > storage.count * 3:
+    # Tombstones (used - count) exceed twice the live entries: rebuild in place
+    # at the same capacity, clearing tombstones. Same policy as the
+    # string backend's delete-time compaction.
     rehashFastMapNim(storage, storage.entries.len)
   true
 
