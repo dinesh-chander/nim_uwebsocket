@@ -1,3 +1,23 @@
+## Optional SIMD scan (nimsimd) for `isLowercaseAscii`: full 16-byte
+## chunks test the A-Z range vectorially, the scalar tail keeps the
+## original predicate. Gates key off the target CPU, not hostCPU.
+const http2UseSse2* =
+  defined(amd64) and
+  (defined(gcc) or defined(clang)) and
+  not defined(js) and not defined(nimHttp2Portable) and not defined(vcc)
+
+## True when the NEON `isLowercaseAscii` scan is compiled in on arm64.
+const http2UseNeon* =
+  (defined(arm64) or defined(aarch64)) and
+  (defined(gcc) or defined(clang)) and
+  not defined(js) and not defined(nimHttp2Portable)
+
+when http2UseSse2:
+  import nimsimd/sse2
+
+when http2UseNeon:
+  import nimsimd/neon
+
 import std/[tables, options]
 import types
 import validation
@@ -207,7 +227,33 @@ proc isH2ResponseForbiddenHeader(name: string): bool {.inline.} =
 proc isH2TrailerForbiddenHeader(name: string): bool {.inline.} =
   name == "content-length" or isH2ResponseForbiddenHeader(name)
 
-proc isLowercaseAscii(s: string): bool {.inline.} =
+## Returns true if the string contains no ASCII uppercase letters.
+proc isLowercaseAscii*(s: string): bool {.inline.} =
+  when http2UseSse2 or http2UseNeon:
+    if s.len >= 16:
+      var i = 0
+      when http2UseSse2:
+        while i + 16 <= s.len:
+          let v = mm_loadu_si128(cast[pointer](cast[uint](unsafeAddr s[0]) + uint(i)))
+          # Uppercase iff 0x41 <= b <= 0x5A (unsigned min trick).
+          let isUpper = mm_andnot_si128(
+            mm_cmpeq_epi8(mm_min_epu8(v, mm_set1_epi8(0x40'u8)), v),
+            mm_cmpeq_epi8(mm_min_epu8(v, mm_set1_epi8(0x5A'u8)), v))
+          if mm_movemask_epi8(isUpper) != 0:
+            return false
+          i += 16
+      elif http2UseNeon:
+        while i + 16 <= s.len:
+          let v = vld1q_u8(cast[pointer](cast[uint](unsafeAddr s[0]) + uint(i)))
+          let isUpper = vandq_u8(vmvnq_u8(vcltq_u8(v, vdupq_n_u8(0x41'u8))),
+                                 vcltq_u8(v, vdupq_n_u8(0x5B'u8)))
+          if vmaxvq_u8(isUpper) != 0:
+            return false
+          i += 16
+      for j in i ..< s.len:
+        if s[j] >= 'A' and s[j] <= 'Z':
+          return false
+      return true
   for c in s:
     if c >= 'A' and c <= 'Z':
       return false

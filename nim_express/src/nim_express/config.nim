@@ -204,7 +204,7 @@ proc applyProfilePreset(cfg: var AppEnvConfig, profileRaw: string) =
     cfg.macosHighQos = true
     cfg.wsCompressionEnabled = false
     cfg.wsWriteCoalesceMaxBytes = 512 * 1024
-    cfg.wsWriteCoalesceMaxFrames = 256
+    cfg.wsWriteCoalesceMaxFrames = 32
     cfg.wsSocketRecvBufferBytes = 256 * 1024
     cfg.wsSocketSendBufferBytes = 512 * 1024
     cfg.wsSocketNotSentLowWaterBytes = 128 * 1024
@@ -265,7 +265,7 @@ proc applyProfilePreset(cfg: var AppEnvConfig, profileRaw: string) =
     cfg.wsBackpressureHighWaterBytes = 1536 * 1024
     cfg.wsCloseOnBackpressureLimit = false
     cfg.wsWriteCoalesceMaxBytes = 128 * 1024
-    cfg.wsWriteCoalesceMaxFrames = 64
+    cfg.wsWriteCoalesceMaxFrames = 32
     cfg.wsSocketRecvBufferBytes = 256 * 1024
     cfg.wsSocketSendBufferBytes = 256 * 1024
     cfg.wsSocketNotSentLowWaterBytes = 32 * 1024
@@ -496,7 +496,11 @@ proc applyJsonConfig(cfg: var AppEnvConfig, root: JsonNode) =
   cfg.wsCloseOnBackpressureLimit = readBool(websocket, "closeOnBackpressureLimit", cfg.wsCloseOnBackpressureLimit)
   cfg.wsResetIdleTimeoutOnSend = readBool(websocket, "resetIdleTimeoutOnSend", cfg.wsResetIdleTimeoutOnSend)
   cfg.wsWriteCoalesceMaxBytes = readInt(websocket, "writeCoalesceMaxBytes", cfg.wsWriteCoalesceMaxBytes, 0)
-  cfg.wsWriteCoalesceMaxFrames = readInt(websocket, "writeCoalesceMaxFrames", cfg.wsWriteCoalesceMaxFrames, 0)
+  # Canonical frame rule (same as env paths): only 8, 16, or 32 are
+  # accepted; any other JSON value keeps the current (default/preset) limit.
+  cfg.wsWriteCoalesceMaxFrames = normalizeWsWriteCoalesceMaxFrames(
+    readInt(websocket, "writeCoalesceMaxFrames", cfg.wsWriteCoalesceMaxFrames, 0),
+    cfg.wsWriteCoalesceMaxFrames)
   cfg.wsSocketRecvBufferBytes = readInt(websocket, "socketRecvBufferBytes", cfg.wsSocketRecvBufferBytes, 0)
   cfg.wsSocketSendBufferBytes = readInt(websocket, "socketSendBufferBytes", cfg.wsSocketSendBufferBytes, 0)
   cfg.wsSocketNotSentLowWaterBytes = readInt(websocket, "socketNotSentLowWaterBytes", cfg.wsSocketNotSentLowWaterBytes, 0)

@@ -50,6 +50,27 @@ capCheck("HTTP/1.1 200 OK\r\n\r", "\nbody", true, "straddle at 3 bytes")
 capCheck("HTTP/1.1 200 OK\r\nX", "\r\nbody", false, "no straddle terminator")
 capCheck(repeat('x', 100), repeat('y', 100), false, "no terminator in either")
 capCheck(repeat('x', 100) & "\r\n\r\n", "", true, "data empty, buf terminator")
+# Cap boundary: the scan covers the first MaxHttp1HeaderBytes + 4
+# bytes, so a terminator starting at MaxHttp1HeaderBytes is inside
+# (ends at cap + 3) and one starting a byte later is outside. Sweep
+# starts around the cap, splitting the combined input at the cap,
+# just before/after it, and mid-way so terminators land in buf, in
+# data, and straddling the boundary.
+for start in [MaxHttp1HeaderBytes - 4, MaxHttp1HeaderBytes - 1,
+              MaxHttp1HeaderBytes, MaxHttp1HeaderBytes + 1,
+              MaxHttp1HeaderBytes + 4]:
+  let combined = repeat('x', start) & "\r\n\r\n" & "tail"
+  let expect = start <= MaxHttp1HeaderBytes
+  for split in [0, start div 2, MaxHttp1HeaderBytes - 1,
+                MaxHttp1HeaderBytes, MaxHttp1HeaderBytes + 1, start, combined.len]:
+    if split < 0 or split >= combined.len:
+      continue  # empty-data case covered separately below
+    capCheck(combined[0 ..< split], combined[split .. ^1], expect,
+      "cap boundary start=" & $start & " split=" & $split)
+  # Terminator entirely in buf, with a non-empty data buffer so the
+  # cap applies (the nil-data path is an uncapped buf-only fallback).
+  capCheck(combined, "x", expect, "cap boundary, terminator in buf start=" & $start)
+
 check hasHeaderTerminatorWithinCap("a\r\n\r\nb", nil, 0), "nil data falls back to buf"
 check not hasHeaderTerminatorWithinCap("abc", nil, 0), "nil data, no terminator"
 

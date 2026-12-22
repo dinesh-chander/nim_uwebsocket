@@ -295,6 +295,66 @@ suite "Config loading":
     delEnv("NIM_EXPRESS_WS_WRITE_COALESCE_MAX_FRAMES")
     check loadAppEnvConfig(path).wsWriteCoalesceMaxFrames == 16
 
+  test "json coalesce frames accept only 8, 16, or 32 and keep prior value otherwise":
+    let framesEnvSaved = snapshotEnv(["NIM_EXPRESS_WS_WRITE_COALESCE_MAX_FRAMES"])
+    defer:
+      restoreEnv(framesEnvSaved)
+    delEnv("NIM_EXPRESS_WS_WRITE_COALESCE_MAX_FRAMES")
+    for (raw, expected) in @[("16", 16), ("8", 8), ("32", 32), ("0", 1), ("1", 1), ("7", 1), ("256", 1), ("64", 1)]:
+      let path = tempConfigPath("nim_express_cfg_ws_json_frames")
+      defer:
+        if fileExists(path):
+          removeFile(path)
+      writeFile(path, """{ "websocket": { "writeCoalesceMaxFrames": """ & raw & """ } }""")
+      check loadAppEnvConfig(path).wsWriteCoalesceMaxFrames == expected
+
+  test "env coalesce frames 0 and 1 keep the json value, valid values override":
+    let path = tempConfigPath("nim_express_cfg_ws_env_frames")
+    defer:
+      if fileExists(path):
+        removeFile(path)
+    writeFile(path, """{ "websocket": { "writeCoalesceMaxFrames": 16 } }""")
+    let envKeys = ["NIM_EXPRESS_WS_WRITE_COALESCE_MAX_FRAMES"]
+    let saved = snapshotEnv(envKeys)
+    defer:
+      restoreEnv(saved)
+    putEnv("NIM_EXPRESS_WS_WRITE_COALESCE_MAX_FRAMES", "0")
+    check loadAppEnvConfig(path).wsWriteCoalesceMaxFrames == 16
+    putEnv("NIM_EXPRESS_WS_WRITE_COALESCE_MAX_FRAMES", "1")
+    check loadAppEnvConfig(path).wsWriteCoalesceMaxFrames == 16
+    putEnv("NIM_EXPRESS_WS_WRITE_COALESCE_MAX_FRAMES", "8")
+    check loadAppEnvConfig(path).wsWriteCoalesceMaxFrames == 8
+
+  test "presets use only allowed coalesce frame values":
+    let framesEnvSaved = snapshotEnv(["NIM_EXPRESS_WS_WRITE_COALESCE_MAX_FRAMES"])
+    defer:
+      restoreEnv(framesEnvSaved)
+    delEnv("NIM_EXPRESS_WS_WRITE_COALESCE_MAX_FRAMES")
+    for profile in @["throughput", "websocket", "latency", "balanced"]:
+      let path = tempConfigPath("nim_express_cfg_preset_frames")
+      defer:
+        if fileExists(path):
+          removeFile(path)
+      writeFile(path, "{ \"profile\": \"" & profile & "\" }")
+      let frames = loadAppEnvConfig(path).wsWriteCoalesceMaxFrames
+      check frames == 8 or frames == 16 or frames == 32
+
+  test "apply config keeps current coalesce frames for invalid cfg values":
+    let webApp = newExpressApp()
+    var cfg = defaultAppEnvConfig()
+    cfg.wsWriteCoalesceMaxFrames = 16
+    webApp.applyAppEnvConfig(cfg)
+    check webApp.server.options.wsWriteCoalesceMaxFrames == 16
+    cfg.wsWriteCoalesceMaxFrames = 256
+    webApp.applyAppEnvConfig(cfg)
+    check webApp.server.options.wsWriteCoalesceMaxFrames == 16
+    cfg.wsWriteCoalesceMaxFrames = 0
+    webApp.applyAppEnvConfig(cfg)
+    check webApp.server.options.wsWriteCoalesceMaxFrames == 16
+    cfg.wsWriteCoalesceMaxFrames = 32
+    webApp.applyAppEnvConfig(cfg)
+    check webApp.server.options.wsWriteCoalesceMaxFrames == 32
+
   test "apply config propagates keepalive stagger and coalesce frames":
     let webApp = newExpressApp()
     var cfg = defaultAppEnvConfig()

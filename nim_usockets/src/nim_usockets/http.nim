@@ -4857,6 +4857,74 @@ const
   AsciiLowerMask32 = 0x20202020'u32
   AsciiLowerMask64 = 0x2020202020202020'u64
 
+when defined(amd64) and (defined(gcc) or defined(clang)) and not defined(vcc):
+  # Case-folded lane compare for `equalsAsciiNoCase`: fold the data lane
+  # with `or 0x20` (the same fold the 8/4-byte SWAR chunks below use) and
+  # compare against the literal lane. Only full 16/32-byte lanes are
+  # vectorised; the caller keeps the SWAR + `ToLowerTable` tail, so the
+  # fold semantics for the remainder are unchanged. AVX2 is reached only
+  # via `__builtin_cpu_supports` dispatch (target attribute, as with the
+  # find kernels above), never via a compile-time gate.
+  {.emit: """
+  #include <immintrin.h>
+
+  static inline int sse2_nocase_lanes(const unsigned char* data, int startPos, int n, const unsigned char* lit);
+
+  __attribute__((target("avx2")))
+  static inline int nocase_avx2_lanes(const unsigned char* data, int startPos, int n, const unsigned char* lit) {
+    int i = startPos;
+    int end = startPos + (n & ~31);
+    __m256i fold = _mm256_set1_epi8((char)0x20);
+    while (i + 32 <= end) {
+      __m256i d = _mm256_or_si256(_mm256_loadu_si256((const __m256i*)(data + i)), fold);
+      __m256i l = _mm256_loadu_si256((const __m256i*)(lit + (i - startPos)));
+      if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(d, l)) != -1) return 0;
+      i += 32;
+    }
+    return sse2_nocase_lanes(data, i, n - (i - startPos), lit + (i - startPos));
+  }
+
+  static inline int sse2_nocase_lanes(const unsigned char* data, int startPos, int n, const unsigned char* lit) {
+    int i = startPos;
+    __m128i fold = _mm_set1_epi8((char)0x20);
+    while (i + 16 <= startPos + n) {
+      __m128i d = _mm_or_si128(_mm_loadu_si128((const __m128i*)(data + i)), fold);
+      __m128i l = _mm_loadu_si128((const __m128i*)(lit + (i - startPos)));
+      if (_mm_movemask_epi8(_mm_cmpeq_epi8(d, l)) != 0xFFFF) return 0;
+      i += 16;
+    }
+    return 1;
+  }
+
+  static inline int dispatch_nocase_lanes(const unsigned char* data, int startPos, int n, const unsigned char* lit) {
+    if (__builtin_cpu_supports("avx2")) return nocase_avx2_lanes(data, startPos, n, lit);
+    return sse2_nocase_lanes(data, startPos, n, lit);
+  }
+  """.}
+  # Non-inline on purpose: the `{.emit.}` kernel above is emitted only
+  # into this module's TU, while `equalsAsciiNoCase` (below) is inlined
+  # into callers' TUs; those must call this one external function.
+  proc nocaseSimdLanes(data: ptr UncheckedArray[byte], startPos, n: int, literal: ptr UncheckedArray[byte]): cint =
+    {.emit: [result, " = dispatch_nocase_lanes(", data, ", ", startPos, ", ", n, ", ", literal, ");"].}
+
+when (defined(aarch64) or defined(arm64)) and (defined(gcc) or defined(clang)) and not defined(vcc):
+  {.emit: """
+  #include <arm_neon.h>
+  static inline int neon_nocase_lanes(const unsigned char* data, int startPos, int n, const unsigned char* lit) {
+    int i = startPos;
+    uint8x16_t fold = vdupq_n_u8(0x20);
+    while (i + 16 <= startPos + n) {
+      uint8x16_t d = vorrq_u8(vld1q_u8(data + i), fold);
+      uint8x16_t l = vld1q_u8(lit + (i - startPos));
+      if (vmaxvq_u8(vceqq_u8(d, l)) != 0xFF) return 0;
+      i += 16;
+    }
+    return 1;
+  }
+  """.}
+  proc nocaseSimdLanes(data: ptr UncheckedArray[byte], startPos, n: int, literal: ptr UncheckedArray[byte]): cint =
+    {.emit: [result, " = neon_nocase_lanes(", data, ", ", startPos, ", ", n, ", ", literal, ");"].}
+
 proc equalsAsciiNoCase(data: openArray[byte], startPos, endPos: int, literal: string): bool {.inline.} =
   let n = endPos - startPos
   if n != literal.len:
@@ -4865,6 +4933,14 @@ proc equalsAsciiNoCase(data: openArray[byte], startPos, endPos: int, literal: st
     return true
 
   var i = 0
+  when defined(amd64) and (defined(gcc) or defined(clang)) and not defined(vcc) or
+       (defined(aarch64) or defined(arm64)) and (defined(gcc) or defined(clang)) and not defined(vcc):
+    # Vectorised full lanes only; SWAR/tail below handle the remainder.
+    if n >= 16:
+      if nocaseSimdLanes(cast[ptr UncheckedArray[byte]](unsafeAddr data[0]), startPos, n,
+                         cast[ptr UncheckedArray[byte]](unsafeAddr literal[0])) == 0:
+        return false
+      i = (n shr 4) shl 4
   let dataBase = cast[uint](unsafeAddr data[startPos])
   let literalBase = cast[uint](unsafeAddr literal[0])
 
@@ -10351,6 +10427,28 @@ func normalizeWsWriteCoalesceMaxFrames*(frames: int, fallback: int): int =
   else:
     fallback
 
+when defined(nimUwebsocketsTest):
+  ## Test-only capture for keepalive pings: when enabled, pings are
+  ## recorded (and the optional hook runs) instead of touching a socket.
+  var testWsKeepalivePingCapture*: bool = false
+  var testWsKeepalivePinged*: seq[WebSocket] = @[]
+  var testWsKeepalivePingHook*: proc(ws: WebSocket) {.closure.} = nil
+
+  ## Reset keepalive ping capture state for tests.
+  proc resetWsKeepalivePingCaptureForTest*() =
+    testWsKeepalivePingCapture = false
+    testWsKeepalivePinged.setLen(0)
+    testWsKeepalivePingHook = nil
+
+proc wsKeepalivePing(ws: WebSocket) {.inline.} =
+  when defined(nimUwebsocketsTest):
+    if testWsKeepalivePingCapture:
+      testWsKeepalivePinged.add(ws)
+      if testWsKeepalivePingHook != nil:
+        testWsKeepalivePingHook(ws)
+      return
+  ws.ping()
+
 proc runWsKeepalive(server: HttpServer) {.inline.} =
   if server == nil or server.websockets.len == 0:
     if server != nil:
@@ -10379,7 +10477,7 @@ proc runWsKeepalive(server: HttpServer) {.inline.} =
     # logic (see below) is what keeps iteration correct when entries are removed
     # mid-sweep, independently of the set lookup.
     if ws != nil and ws.isOpen and ws.socket != nil:
-      ws.ping()
+      wsKeepalivePing(ws)
 
     # removeTrackedWebSocket uses swap-delete. If ping/close handling removed
     # the current socket, keep the cursor at this index so the swapped-in socket
@@ -14055,10 +14153,38 @@ proc setWsWriteCoalesceLimits*(server: HttpServer, maxBytes: int, maxFrames: int
   server.options.wsWriteCoalesceMaxBytes = max(0, maxBytes)
   server.options.wsWriteCoalesceMaxFrames = max(0, maxFrames)
 
+# Forward declarations: the keepalive timer helpers are defined
+# below, after this setter, but a post-listen call must re-arm the
+# already-created timer instead of only changing the option.
+proc onWsKeepaliveFire(timer: UsTimerPtr) {.cdecl, used.}
+proc bindTimerServer(timer: UsTimerPtr, server: HttpServer) {.inline, used.}
+
 ## Configure how many timer ticks one full websocket keepalive sweep is spread over
-proc setWsKeepaliveStagger*(server: HttpServer, staggerTicks: int) =
+proc setWsKeepaliveStagger*(server: HttpServer, staggerTicks: int) {.gcsafe.} =
   ## Spread keepalive pings over this many timer ticks; zero restores one ping burst per tick.
+  ## Safe after ``listen``: an existing keepalive timer is re-armed at the new
+  ## period (or closed when the period becomes zero), and a timer is created
+  ## when the server already has a loop but no keepalive timer yet.
+  if server == nil:
+    return
   server.options.wsKeepaliveStaggerTicks = max(0, staggerTicks)
+  let wsTickMs = wsKeepaliveTickIntervalMs(server.options.wsKeepaliveInterval,
+    server.options.wsKeepaliveStaggerTicks)
+  if server.wsKeepaliveTimer != nil:
+    if wsTickMs > 0:
+      us_timer_set(server.wsKeepaliveTimer, onWsKeepaliveFire, wsTickMs.cint, wsTickMs.cint)
+    else:
+      us_timer_close(server.wsKeepaliveTimer)
+      server.wsKeepaliveTimer = nil
+  elif server.loop != nil and wsTickMs > 0:
+    server.wsKeepaliveTimer = us_create_timer(server.loop, 0, sizeof(pointer).cuint)
+    if server.wsKeepaliveTimer != nil:
+      # Timer ext is C-owned raw storage; writing it from a gcsafe
+      # setter is safe here (no GC-managed state is stored).
+      {.cast(gcsafe).}: bindTimerServer(server.wsKeepaliveTimer, server)
+      us_timer_set(server.wsKeepaliveTimer, onWsKeepaliveFire, wsTickMs.cint, wsTickMs.cint)
+    else:
+      server.wsKeepaliveTimer = nil
 
 ## Configure the websocket coalesce frame limit, accepting only 8, 16, or 32
 proc setWsWriteCoalesceMaxFrames*(server: HttpServer, maxFrames: int) =

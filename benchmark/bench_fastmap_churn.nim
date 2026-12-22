@@ -38,6 +38,10 @@ proc makeVals(n: int): seq[string] =
 
 var sink = 0
 
+proc fail(msg: string) {.noreturn.} =
+  echo "FAIL ", msg
+  quit(1)
+
 proc benchMapBulkInsert(n: int, reps: int) =
   let keys = makeKeys(n, 1)
   let vals = makeVals(n)
@@ -65,7 +69,7 @@ proc benchMapDeleteThenLookup(n: int, reps: int) =
       discard m.put(keys[i], vals[i])
     for i in 0 ..< cut:
       discard m.del(keys[i])
-    if m.len != n - cut: echo "FAIL map delete-then-lookup len"
+    if m.len != n - cut: fail("map delete-then-lookup len")
     var t0 = nowNs()
     for _ in 0 ..< 4:
       for i in cut ..< n:
@@ -93,10 +97,15 @@ proc benchMapChurnFresh(n: int, rounds: int) =
       discard m.del(keys[(r - 1) * n + i])
     for i in 0 ..< n div 2:
       discard m.put(keys[r * n + i], vals[i])
-    for i in 0 ..< n:
-      if m.contains(keys[r * n + (i mod (n div 2))]): inc sink
+    # Verify both halves after each round: the fresh first half of
+    # generation r and the surviving second half of generation 0
+    # (only first halves are ever re-inserted).
+    for i in 0 ..< n div 2:
+      if not m.contains(keys[r * n + i]): fail("map churn-fresh fresh half r=" & $r & " i=" & $i)
+      if not m.contains(keys[(n div 2) + i]): fail("map churn-fresh survivor half r=" & $r & " i=" & $i)
+      inc sink
+    if m.len != n: fail("map churn-fresh len r=" & $r)
   let dt = nowNs() - t0
-  if m.len != n: echo "FAIL map churn-fresh len ", m.len
   echo fmt"  map churn-fresh      n={n:<7} rounds={rounds:<3} {fmtNs(dt.float / (rounds * n * 3).float):>10} /op"
 
 proc benchMapChurnSameKey(n: int, rounds: int) =
@@ -111,7 +120,7 @@ proc benchMapChurnSameKey(n: int, rounds: int) =
       discard m.del(keys[i])
       discard m.put(keys[i], vals[i])
   let dt = nowNs() - t0
-  if m.len != n: echo "FAIL map churn-same-key len"
+  if m.len != n: fail("map churn-same-key len")
   echo fmt"  map churn-same-key   n={n:<7} rounds={rounds:<3} {fmtNs(dt.float / (rounds * n * 2).float):>10} /op"
 
 proc benchSetBulkInsert(n: int, reps: int) =
@@ -137,7 +146,7 @@ proc benchSetDeleteThenLookup(n: int, reps: int) =
       discard s.incl(keys[i])
     for i in 0 ..< cut:
       discard s.excl(keys[i])
-    if s.len != n - cut: echo "FAIL set delete-then-lookup len"
+    if s.len != n - cut: fail("set delete-then-lookup len")
     var t0 = nowNs()
     for _ in 0 ..< 4:
       for i in cut ..< n:
@@ -162,10 +171,15 @@ proc benchSetChurnFresh(n: int, rounds: int) =
       discard s.excl(keys[(r - 1) * n + i])
     for i in 0 ..< n div 2:
       discard s.incl(keys[r * n + i])
-    for i in 0 ..< n:
-      if s.contains(keys[r * n + (i mod (n div 2))]): inc sink
+    # Verify both halves after each round: the fresh first half of
+    # generation r and the surviving second half of generation 0
+    # (only first halves are ever re-inserted).
+    for i in 0 ..< n div 2:
+      if not s.contains(keys[r * n + i]): fail("set churn-fresh fresh half r=" & $r & " i=" & $i)
+      if not s.contains(keys[(n div 2) + i]): fail("set churn-fresh survivor half r=" & $r & " i=" & $i)
+      inc sink
+    if s.len != n: fail("set churn-fresh len r=" & $r)
   let dt = nowNs() - t0
-  if s.len != n: echo "FAIL set churn-fresh len"
   echo fmt"  set churn-fresh      n={n:<7} rounds={rounds:<3} {fmtNs(dt.float / (rounds * n * 3).float):>10} /op"
 
 proc benchSetChurnSameKey(n: int, rounds: int) =
@@ -179,7 +193,7 @@ proc benchSetChurnSameKey(n: int, rounds: int) =
       discard s.excl(keys[i])
       discard s.incl(keys[i])
   let dt = nowNs() - t0
-  if s.len != n: echo "FAIL set churn-same-key len"
+  if s.len != n: fail("set churn-same-key len")
   echo fmt"  set churn-same-key   n={n:<7} rounds={rounds:<3} {fmtNs(dt.float / (rounds * n * 2).float):>10} /op"
 
 when isMainModule:

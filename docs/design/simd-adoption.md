@@ -107,6 +107,20 @@ All 38 middleware sources reviewed. **Adopted** = `simdStrEquals` on a genuine p
 | `server_timing.nim` | Not adopted | Timing header formatting; no compare. |
 | `timeout.nim` | Not adopted | Deadline/timing; no string compare. |
 
+## Core remaining — second pass (perf/simd-all-files)
+
+Follow-up audit items 9–10 plus the remaining core surfaces, measured on
+the dev host (AVX2-capable, clang/gcc, `-d:release --opt:speed`).
+
+| Site | Decision | Measured / reason |
+|------|----------|-------------------|
+| `helpers/simd_str.nim` — `simdStrEquals` AVX2 long-key path | **Adopted** (n > 16, runtime dispatch) | `{.emit.}` C kernel with `target("avx2")` + cached `__builtin_cpu_supports` check; nimsimd `avx2` intrinsics cannot be used directly (plain `importc`, no target attribute — fails to compile without a global `-mavx2`). Exact-match: 1024 B 18.9 → 9.3 ns (2.0× vs SSE2); ≤256 B wash (2.5–4.7 ns either way, two extra calls dominate); still slower than glibc `memcmp` on exact long keys, as before. `test_simd_str` green. |
+| `http.nim` — `equalsAsciiNoCase` | **Adopted** (n ≥ 16 lanes) | 16-byte SSE2 / NEON, 32-byte AVX2 lanes fold data with `or 0x20` + `cmpeq`; the existing SWAR 8/4-byte chunks and `ToLowerTable` tail are untouched for the remainder, so fold semantics are preserved. Equivalence test vs the pre-SIMD SWAR body on the header-name corpus (lane boundaries, case variants, offsets) in `test_simd_parse_equiv`. |
+| `direct_engine.nim` — `skipJsonNumber` digit scan | **Adopted** (scan only) | `advanceDigitRun`: SSE2/NEON `0x30..0x39` range test, 16 B/lane, scalar tail. `benchmark/bench_numeric_fastjson.nim`: 100-digit skip 26.1 → 5.3 ns (4.9×), 1000×20-digit array 6355 → 4106 ns (1.55×), 30-digit 7.7 → 6.8 ns (1.13×), 10-digit wash. `parseValue` conversion loops (uint64/float) **not** changed: conversion is a sequential `*10+d` chain and the scan is ≤8 ns at realistic lengths, so a vector prologue would lose there (as the audit predicted). |
+| `async_logger.nim` / `logger_simd.c` | **Adopted**: `hasLogMarkerBytes` | JSON escape / needs-escape already SIMD (SSE2/NEON). New `log_has_marker` C helper tests the contiguous separator range 0x1D–0x1F in 16-byte lanes, gated ≥ 16 B in Nim; `copyLogBytes` keeps its `copyMem` fast path. `putTextEscaped` (text/compact formats only, JSON is default) and the field-split loops in `formatSlot*` left scalar — per-byte `putByte` is allocation-free and the split loops are separator-driven, not bulk scans. `test_async_logger` 67/67 green. |
+| `helpers/swar_group.nim`, `fast_map.nim`, `fast_set.nim` | **No win** | Probes already use `swarMatch16` (SSE2/NEON 16-slot groups) and key compares use `simdStrEquals` (now AVX2 for long keys). Remaining loops: `nextFastMapStringOccupiedIdx` already SWAR 8-byte; small-map linear scan is ≤ 8 entries by design (`SmallMapLinearScanThreshold`); `resetFastMapCtrl` is cold init; `nimWyHash` already measured rejected. |
+| `middlewares/*` (session, static_files, body_parser) | **No win** | Re-confirmed against the per-file table above: session cookie prefix is a short fixed literal, `isSafeSessionId/Key` are short charset checks, `static_files` is split + symlink-security dominated (prefix already `simdStrEquals`), `body_parser` uses libc `find` (already SIMD `memchr`) for `%`/`+` and is parsing-dominated. No 1–2 clear wins found; do not vectorise without a new profile. |
+
 ## Benchmarks
 
 - `nim_utils/benchmark/bench_simd_str.nim` — `simdStrEquals` vs `equalMem` by length.

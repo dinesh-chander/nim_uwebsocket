@@ -59,6 +59,101 @@ proc parseOpcode(value: int): Option[WebSocketOpcode] {.inline.} =
   of ord(wsPong): some(wsPong)
   else: none(WebSocketOpcode)
 
+## Optional SIMD helpers (nimsimd) for the codec below: case-folded
+## token compares and the ASCII pre-scan in `isValidClosePayload`.
+## Gates key off the target CPU, not hostCPU; i386 is excluded
+## because SSE2 is not part of its baseline ISA.
+const wsCodecUseSse2* =
+  defined(amd64) and
+  (defined(gcc) or defined(clang)) and
+  not defined(js) and not defined(nimWebSocketPortable) and not defined(vcc)
+
+## True when the NEON WebSocket codec helpers are compiled in on arm64.
+const wsCodecUseNeon* =
+  (defined(arm64) or defined(aarch64)) and
+  (defined(gcc) or defined(clang)) and
+  not defined(js) and not defined(nimWebSocketPortable)
+
+when wsCodecUseSse2:
+  import nimsimd/sse2
+
+when wsCodecUseNeon:
+  import nimsimd/neon
+
+proc isAsciiSpan(p: pointer, len: int): bool {.inline.} =
+  # True iff every byte in the `len` bytes at `p` is < 0x80. Vector
+  # chunks test the sign bit per lane; the scalar tail covers the
+  # remainder, so a true result covers the whole span.
+  var i = 0
+  when wsCodecUseSse2:
+    while i + 16 <= len:
+      if mm_movemask_epi8(mm_loadu_si128(cast[pointer](cast[uint](p) + uint(i)))) != 0:
+        return false
+      i += 16
+  elif wsCodecUseNeon:
+    while i + 16 <= len:
+      if vmaxvq_u8(vld1q_u8(cast[pointer](cast[uint](p) + uint(i)))) >= 0x80'u8:
+        return false
+      i += 16
+  while i < len:
+    if cast[ptr UncheckedArray[byte]](p)[i] >= 0x80:
+      return false
+    inc i
+  true
+
+proc foldedTokenMatches(valuePtr: pointer, token: string): bool {.inline.} =
+  # Case-folded compare of the `token.len` bytes at `valuePtr` against
+  # `token`: only ASCII A-Z in the value are folded (OR 0x20 would
+  # also fold punctuation such as '@' to '`'). Callers use this only
+  # for tokens of at least 16 bytes; shorter tokens stay scalar.
+  when wsCodecUseSse2:
+    var j = 0
+    while j + 16 <= token.len:
+      let v = mm_loadu_si128(cast[pointer](cast[uint](valuePtr) + uint(j)))
+      let t = mm_loadu_si128(cast[pointer](cast[uint](unsafeAddr token[0]) + uint(j)))
+      let le5A = mm_cmpeq_epi8(mm_min_epu8(v, mm_set1_epi8(0x5A'u8)), v)
+      let le40 = mm_cmpeq_epi8(mm_min_epu8(v, mm_set1_epi8(0x40'u8)), v)
+      let folded = mm_add_epi8(v, mm_and_si128(mm_andnot_si128(le40, le5A),
+                                               mm_set1_epi8(32'u8)))
+      if mm_movemask_epi8(mm_cmpeq_epi8(folded, t)) != 0xFFFF:
+        return false
+      j += 16
+    while j < token.len:
+      var c = cast[ptr UncheckedArray[char]](valuePtr)[j]
+      if c in 'A'..'Z':
+        c = chr(ord(c) + 32)
+      if c != token[j]:
+        return false
+      inc j
+    true
+  elif wsCodecUseNeon:
+    var j = 0
+    while j + 16 <= token.len:
+      let v = vld1q_u8(cast[pointer](cast[uint](valuePtr) + uint(j)))
+      let t = vld1q_u8(cast[pointer](cast[uint](unsafeAddr token[0]) + uint(j)))
+      let isUpper = vandq_u8(vmvnq_u8(vcltq_u8(v, vdupq_n_u8(0x41'u8))),
+                             vcltq_u8(v, vdupq_n_u8(0x5B'u8)))
+      let folded = vaddq_u8(v, vandq_u8(isUpper, vdupq_n_u8(32'u8)))
+      if vmaxvq_u8(vmvnq_u8(vceqq_u8(folded, t))) != 0:
+        return false
+      j += 16
+    while j < token.len:
+      var c = cast[ptr UncheckedArray[char]](valuePtr)[j]
+      if c in 'A'..'Z':
+        c = chr(ord(c) + 32)
+      if c != token[j]:
+        return false
+      inc j
+    true
+  else:
+    for j in 0 ..< token.len:
+      var c = cast[ptr UncheckedArray[char]](valuePtr)[j]
+      if c in 'A'..'Z':
+        c = chr(ord(c) + 32)
+      if c != token[j]:
+        return false
+    true
+
 proc isValidCloseCode(code: int): bool {.inline.} =
   (code >= 1000 and code <= 1015 and code != 1004 and code != 1005 and code != 1006) or
     (code >= 3000 and code <= 4999)
@@ -71,28 +166,22 @@ proc isValidClosePayload(payload: string): bool {.inline.} =
   let code = (ord(payload[0]) shl 8) or ord(payload[1])
   if not code.isValidCloseCode():
     return false
-  payload.len == 2 or payload[2..^1].validateUtf8() == -1
-
-proc unmaskScalarSmall(payload: ptr char, length: int, maskKey: array[4, char]) {.inline.} =
-  let p = cast[ptr UncheckedArray[byte]](payload)
-  let k = cast[ptr UncheckedArray[byte]](unsafeAddr maskKey[0])
-  var i = 0
-  when cpuEndian == littleEndian:
-    let m32 = uint32(k[0]) or (uint32(k[1]) shl 8) or
-              (uint32(k[2]) shl 16) or (uint32(k[3]) shl 24)
-    while i + 4 <= length:
-      let src = cast[ptr uint32](addr p[i])
-      src[] = src[] xor m32
-      i += 4
-  while i < length:
-    p[i] = p[i] xor k[i and 3]
-    inc i
+  if payload.len == 2:
+    return true
+  # ASCII pre-scan: an all-ASCII reason is trivially valid UTF-8, so
+  # skip `validateUtf8` only when the whole reason is ASCII. Any high
+  # byte falls back to `validateUtf8`, which stays authoritative for
+  # overlongs, surrogates and out-of-range sequences.
+  when wsCodecUseSse2 or wsCodecUseNeon:
+    if isAsciiSpan(unsafeAddr payload[2], payload.len - 2):
+      return true
+  payload[2..^1].validateUtf8() == -1
 
 proc unmaskPayload(payload: ptr char, length: int, maskKey: array[4, char]) {.inline.} =
-  if length < 16:
-    unmaskScalarSmall(payload, length, maskKey)
-  else:
-    wsUnmaskPayload(payload, length, maskKey)
+  # Route through `wsUnmaskPayload` for every length, like `http.nim`:
+  # the C helper selects AVX2/SSE2/NEON at runtime and its scalar
+  # tail preserves the `i and 3` mask phase for short payloads.
+  wsUnmaskPayload(payload, length, maskKey)
 
 proc containsHeaderTokenNoCase(value, token: string): bool {.inline, used.} =
   if value.len == 0 or token.len == 0:
@@ -112,13 +201,17 @@ proc containsHeaderTokenNoCase(value, token: string): bool {.inline, used.} =
       dec last
 
     if last >= start and (last - start + 1) == token.len:
-      var matched = true
-      for j in 0..<token.len:
-        if value[start + j].toLowerAscii != token[j]:
-          matched = false
-          break
-      if matched:
-        return true
+      if token.len >= 16:
+        if foldedTokenMatches(cast[pointer](addr value[start]), token):
+          return true
+      else:
+        var matched = true
+        for j in 0..<token.len:
+          if value[start + j].toLowerAscii != token[j]:
+            matched = false
+            break
+        if matched:
+          return true
   false
 
 proc containsHeaderTokenNoCase(value: fast_map.FastStringView, token: string): bool {.inline.} =
@@ -141,16 +234,20 @@ proc containsHeaderTokenNoCase(value: fast_map.FastStringView, token: string): b
       dec last
 
     if last >= start and (last - start + 1) == token.len:
-      var matched = true
-      for j in 0..<token.len:
-        var c = chars[start + j]
-        if c in 'A'..'Z':
-          c = chr(ord(c) + 32)
-        if c != token[j]:
-          matched = false
-          break
-      if matched:
-        return true
+      if token.len >= 16:
+        if foldedTokenMatches(cast[pointer](addr chars[start]), token):
+          return true
+      else:
+        var matched = true
+        for j in 0..<token.len:
+          var c = chars[start + j]
+          if c in 'A'..'Z':
+            c = chr(ord(c) + 32)
+          if c != token[j]:
+            matched = false
+            break
+        if matched:
+          return true
   false
 
 ## Compute the base64 Sec-WebSocket-Accept value for a client key via SHA1.
@@ -158,6 +255,19 @@ proc generateAcceptKey*(key: string): string =
   let combined = key & WebSocketGuid
   let bytes = secureHashBytes(combined)
   result = base64.encode(bytes)
+
+when defined(nimUwebsocketsTest):
+  ## Test hook exposing the string overload of `containsHeaderTokenNoCase`.
+  proc containsHeaderTokenNoCaseForTest*(value, token: string): bool {.inline.} =
+    containsHeaderTokenNoCase(value, token)
+
+  ## Test hook exposing the view overload of `containsHeaderTokenNoCase`.
+  proc containsHeaderTokenNoCaseViewForTest*(value: fast_map.FastStringView, token: string): bool {.inline.} =
+    containsHeaderTokenNoCase(value, token)
+
+  ## Test hook exposing `isValidClosePayload`.
+  proc isValidClosePayloadForTest*(payload: string): bool {.inline.} =
+    isValidClosePayload(payload)
 
 ## Check whether request headers signal a WebSocket upgrade request.
 proc isWebSocketUpgrade*(headers: FastMap[string]): bool =

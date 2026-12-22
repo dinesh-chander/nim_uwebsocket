@@ -955,9 +955,10 @@ proc setWsCompressionBypass*(
 proc setWsCompressionBackpressureBypass*(app: ExpressApp, bytes: int) =
   app.server.setWsCompressionBackpressureBypass(bytes)
 
-## Set the max bytes and frames coalesced per WebSocket write.
+## Set the max bytes and frames coalesced per WebSocket write; only 8, 16, or 32 frames are accepted, keeping the current frame limit otherwise.
 proc setWsWriteCoalesceLimits*(app: ExpressApp, maxBytes: int, maxFrames: int) =
-  app.server.setWsWriteCoalesceLimits(maxBytes, maxFrames)
+  app.server.setWsWriteCoalesceLimits(
+    maxBytes, normalizeWsWriteCoalesceMaxFrames(maxFrames, app.server.options.wsWriteCoalesceMaxFrames))
 
 ## Set the WebSocket coalesce frame limit, accepting only 8, 16, or 32.
 proc setWsWriteCoalesceMaxFrames*(app: ExpressApp, maxFrames: int) =
@@ -3895,8 +3896,10 @@ proc setupHandlers(app: ExpressApp) =
   let hasRouteMatchHook = app.hasRouteMatchedHook
   # Bare static fast path: no middleware, hooks, advices, or error hooks
   # registered anywhere, so a static sync route can run its handler
-  # directly, skipping the sync-middleware gate, async handoff checks,
-  # and handler-stall bookkeeping. Any registration disables it.
+  # directly, skipping the sync-middleware gate and async handoff
+  # checks. Handler-stall handling is preserved: a handler that returns
+  # without finishing the response still gets a 500. Any registration
+  # disables it.
   let bareSyncFastPath =
     not hasMiddlewares and not hasStartHook and not hasEndHook and
     not hasBeforeRouteAdvice and not hasBeforeHandlerAdv and not hasAfterHandlerAdv and
@@ -3992,6 +3995,8 @@ proc setupHandlers(app: ExpressApp) =
         except Defect:
           if not res.finished:
             res.serverError()
+        if not res.finished:
+          res.serverError()
         bareHandled = true
       var syncMiddlewareOk = true
       if not bareHandled and continueAfterAdvice and not res.finished and app.allBaseSyncMiddlewares:

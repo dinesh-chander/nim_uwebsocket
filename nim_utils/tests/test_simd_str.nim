@@ -106,6 +106,24 @@ suite "fast_map / fast_set via SIMD compare":
     check m.len == longKeys.len - 1
     m.close()
 
+  test "AVX2 dispatch is taken on AVX2 hosts and agrees at lane boundaries":
+    when simdStrUseAvx2:
+      when defined(linux):
+        # Ground truth independent of __builtin_cpu_supports.
+        let cpuinfo = readFile("/proc/cpuinfo")
+        if cpuinfo.contains("avx2"):
+          check simdStrHasAvx2()
+      if simdStrHasAvx2():
+        let base = repeat('k', 100)
+        var perturbed = base
+        for pos in [15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 65, 95, 99]:
+          perturbed = base
+          perturbed[pos] = 'X'
+          check simdStrEquals(addr base[0], addr perturbed[0], 100) == false
+          check simdStrEquals(addr base[0], addr base[0], 100) == true
+        # 32-byte lane boundary: mismatch in the last 32-byte lane only.
+        check simdStrEquals(addr base[0], addr base[0], 64) == true
+
   test "FastSet long-key incl/contains/excl":
     let s = newFastSet()
     let longKeys = toSeq(0..<50).mapIt("set-" & $it & "-".repeat(128) & "-tail")

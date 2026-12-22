@@ -58,6 +58,7 @@ type
     opcode*: WsOpcode
     tickMs*: int
     ## Reuse one pre-masked frame per payload instead of encoding a frame on every send.
+    ## Alpha payloads only: realtime sequence numbers would freeze in a prebuilt frame.
     staticFrame*: bool
     ## Optional outbound bind IPs (round-robin) to scale past ~28k conns to one dst IP:port.
     bindHosts*: seq[string]
@@ -173,6 +174,10 @@ proc generateTestPayload*(size: int): string =
     result[i] = chr(65 + (i mod 26))
 
 ## Build one masked frame for a payload and opcode, ready to resend unchanged.
+## Tradeoff: the frame (including its mask key) is reused verbatim for the whole
+## run, so the same mask key is resent indefinitely. That is acceptable for a
+## load tool, but it is not RFC 6455 unpredictable-key masking; use
+## ``--no-static-frame`` when server-side masking conformance matters.
 proc buildStaticFrame*(payload: string, opcode: WsOpcode): string =
   encodeWsFrame(opcode, payload, masked = true)
 
@@ -294,6 +299,17 @@ proc parsePayloadKind*(s: string): PayloadKind =
     pkAlpha
   else:
     quit "--payload must be alpha or realtime"
+
+## Return the rejection message for a `--static-frame` combination, or "" when allowed.
+## Static frames are built once, so realtime payloads are rejected: their per-send
+## sequence number would otherwise stay frozen at the value baked into the frame.
+proc staticFrameRejection*(lenMode: PayloadLenMode, payloadKind: PayloadKind): string =
+  if lenMode != plmStatic:
+    "--static-frame requires --len static"
+  elif payloadKind == pkRealtime:
+    "--static-frame is incompatible with --payload realtime: realtime payloads carry a per-send sequence number that a prebuilt frame would freeze"
+  else:
+    ""
 
 proc parseBool*(s: string): bool =
   case s.toLowerAscii().strip()
@@ -462,7 +478,8 @@ proc parseCommandLine*(): WsClientConfig =
       echo "  --out-mps R           Per-connection outbound msg/s from timer (0 = off; default 0)"
       echo "  --opcode text|binary  Outbound application frame opcode (default text)"
       echo "  --tick-ms MS          Timer step for --out-mps (default 10)"
-      echo "  --static-frame        Pre-build and reuse one masked frame per payload (static len only)"
+      echo "  --static-frame        Pre-build and reuse one masked frame per payload (static len, alpha only;"
+      echo "                        same mask key resent all run — load-tool tradeoff, see --no-static-frame)"
       echo "  --no-static-frame     Encode a fresh frame on every send (default)"
       echo ""
       echo "Ramp & reconnect"
@@ -524,8 +541,9 @@ proc parseCommandLine*(): WsClientConfig =
     result.maxLen = result.msgLen
   if result.tickMs < 1:
     quit "--tick-ms must be >= 1"
-  if result.staticFrame and result.lenMode != plmStatic:
-    quit "--static-frame requires --len static"
+  let staticRejection = staticFrameRejection(result.lenMode, result.payloadKind)
+  if staticRejection.len > 0:
+    quit staticRejection
   if result.openMessages < 0:
     quit "--open-msgs must be >= 0"
   if result.outMps < 0:
@@ -703,16 +721,18 @@ proc onRetrySweepFire(timer: UsTimerPtr) {.cdecl.} =
 const StaticSendBufLimit = 16 * 1024 * 1024
 
 ## Write a pre-encoded masked frame without re-encoding, buffering short writes like the client send path.
-proc sendPrebuiltFrame(state: WsConnection, frame: string) {.inline, gcsafe.} =
+## Returns false when the frame is dropped (closed state, empty frame, or over
+## the send-buffer limit) so callers do not count dropped frames as sent.
+proc sendPrebuiltFrame*(state: WsConnection, frame: string): bool {.inline, gcsafe.} =
   if state == nil or state.socket == nil or state.state != csOpen or frame.len == 0:
-    return
+    return false
   if frame.len > StaticSendBufLimit:
-    return
+    return false
   if state.sendBuf.len > state.sendBufPos:
     if state.sendBuf.len + frame.len > StaticSendBufLimit:
-      return
+      return false
     state.sendBuf.add frame
-    return
+    return true
   let written = us_socket_write(if state.useSsl: 1.cint else: 0.cint, state.socket, frame.cstring, frame.len.cint, 0)
   if written < cint(frame.len):
     let start = if written > 0: int(written) else: 0
@@ -721,6 +741,7 @@ proc sendPrebuiltFrame(state: WsConnection, frame: string) {.inline, gcsafe.} =
     state.sendBufPos = 0
     if remaining > 0:
       copyMem(addr state.sendBuf[0], unsafeAddr frame[start], remaining)
+  true
 
 proc sendOneApp(ctx: ptr WorkerContext, state: WsConnection, slotIx: int) {.inline, gcsafe.} =
   if ctx == nil or ctx.done or ctx.draining: return
@@ -728,8 +749,8 @@ proc sendOneApp(ctx: ptr WorkerContext, state: WsConnection, slotIx: int) {.inli
   if ctx.staticFrame:
     let frameIx = staticFrameIndex(ctx.payloadKind, slotIx, ctx.staticFrames.len)
     if frameIx >= 0:
-      sendPrebuiltFrame(state, ctx.staticFrames[frameIx])
-      inc ctx.localStats.sent
+      if sendPrebuiltFrame(state, ctx.staticFrames[frameIx]):
+        inc ctx.localStats.sent
       return
   let pl =
     case ctx.payloadKind
@@ -921,14 +942,10 @@ proc workerThread(args: WorkerArgs) {.thread.} =
       for i in 0..<args.connectionsPerThread:
         ctx.payloadScratch[i] = generateRealtimePayload(args.maxLen, args.workerId, i, 0'u64, 12)
         ctx.seqFieldOffset[i] = seqOffsetInRealtimePayload(ctx.payloadScratch[i])
-    if args.staticFrame:
-      case args.payloadKind
-      of pkAlpha:
-        ctx.staticFrames = @[buildStaticFrame(args.staticPayload, args.opcode)]
-      of pkRealtime:
-        ctx.staticFrames = newSeq[string](args.connectionsPerThread)
-        for i in 0..<args.connectionsPerThread:
-          ctx.staticFrames[i] = buildStaticFrame(ctx.payloadScratch[i], args.opcode)
+    # parseCommandLine rejects --static-frame with pkRealtime (see
+    # staticFrameRejection); only alpha frames are ever prebuilt here.
+    if args.staticFrame and args.payloadKind == pkAlpha:
+      ctx.staticFrames = @[buildStaticFrame(args.staticPayload, args.opcode)]
     ctx.openSlots = @[]
     ctx.openSlotPos = newSeq[int](args.connectionsPerThread)
     for i in 0 ..< ctx.openSlotPos.len:

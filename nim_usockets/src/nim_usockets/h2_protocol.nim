@@ -318,6 +318,11 @@ proc serializeDataView*(streamId: uint32, data: openArray[char], endStream: bool
     buf.setLen(pos + data.len)
     copyMem(addr buf[pos], unsafeAddr data[0], data.len)
 
+# SIMD audit: this file has no byte-set scans to vectorize. The
+# SETTINGS loop below walks fixed 6-byte records (id + value), frame
+# parsing reads fixed-size headers, and `extractHeaderBlock` /
+# `stripPadding` use the length-prefixed padding byte to slice, not
+# scan. No scan exists whose SIMD version could change semantics.
 proc applySettingsInner(target: var H2Settings, data: ptr UncheckedArray[byte], payloadLen: int) {.inline.} =
   var pos = 0
   while pos + 6 <= payloadLen:
